@@ -1,11 +1,11 @@
-# Reusable Rust CLI release pipeline (myelum/ci): tag/main guard, matrix builds, checksums, attestation, GitHub Release publish.
+# Reusable Rust CLI release pipeline (myelum/ci): tag/main guard, mandatory green CI check, matrix builds, checksums, attestation, GitHub Release publish.
 name: rust-cli-release
 
 on:
   workflow_call:
     inputs:
       tag:
-        description: "Release tag vX.Y.Z[-pre] (empty uses git tag on tag pushes, else reads version from Cargo.toml)"
+        description: "Release tag vX.Y.Z[-pre] (empty uses git tag on tag pushes, else reads package/workspace version from Cargo.toml)"
         required: false
         type: string
         default: ""
@@ -33,8 +33,18 @@ on:
         required: false
         type: string
         default: ""
+      require-green-workflow:
+        description: "Workflow filename that must be green on HEAD before releasing (e.g. ci.yml)"
+        required: false
+        type: string
+        default: "ci.yml"
       auditable:
         description: "Build with cargo auditable and run cargo audit bin on Linux/Windows artifacts"
+        required: false
+        type: boolean
+        default: true
+      attest:
+        description: "Generate GitHub build provenance attestation (set false on private repos without artifact attestations)"
         required: false
         type: boolean
         default: true
@@ -77,6 +87,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      actions: read
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
@@ -96,9 +107,15 @@ jobs:
           echo "releases run from main or vX.Y.Z tags only (ref: $REF)" >&2
           exit 1
 
+      - name: Require green CI workflow input
+        if: inputs.require-green-workflow == ''
+        run: |
+          echo "refusing to publish without a CI gate: set require-green-workflow (e.g. ci.yml)" >&2
+          exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Resolve tag, validate inputs, and plan target matrix
+      - name: Resolve tag, validate inputs, existing tag SHA, and plan target matrix
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
@@ -120,8 +137,45 @@ jobs:
           prefix="${INPUT_PREFIX:-$INPUT_BIN}"
           [[ "$prefix" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid asset-prefix: $prefix" >&2; exit 1; }
 
-          cargo_ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
-          [ -n "$cargo_ver" ] || { echo "could not read version from Cargo.toml" >&2; exit 1; }
+          cargo_ver=$(python3 - <<'PY'
+          import glob, os, pathlib, sys, tomllib
+
+          root = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ws_ver = root.get("workspace", {}).get("package", {}).get("version")
+          target_pkg = os.environ.get("INPUT_PKG", "").strip()
+
+          def resolve_ver(manifest):
+              pkg = manifest.get("package") or {}
+              ver = pkg.get("version")
+              if isinstance(ver, str) and ver:
+                  return ver
+              if isinstance(ver, dict) and ver.get("workspace") is True and isinstance(ws_ver, str) and ws_ver:
+                  return ws_ver
+              return None
+
+          resolved = None
+          if target_pkg:
+              if (root.get("package") or {}).get("name") == target_pkg:
+                  resolved = resolve_ver(root)
+              if not resolved:
+                  for pattern in root.get("workspace", {}).get("members", []):
+                      for member_dir in sorted(glob.glob(pattern)):
+                          toml_path = pathlib.Path(member_dir) / "Cargo.toml"
+                          if not toml_path.is_file():
+                              continue
+                          manifest = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+                          if (manifest.get("package") or {}).get("name") == target_pkg:
+                              resolved = resolve_ver(manifest)
+                              break
+                      if resolved:
+                          break
+          if not resolved:
+              resolved = resolve_ver(root) or (ws_ver if isinstance(ws_ver, str) else None)
+          if not resolved:
+              sys.exit(f"could not resolve version for package '{target_pkg}' from Cargo.toml")
+          print(resolved)
+          PY
+          )
 
           if [ -n "$INPUT_TAG" ]; then
             tag="$INPUT_TAG"
@@ -133,6 +187,14 @@ jobs:
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "bad tag: $tag" >&2; exit 1; }
           ver="${tag#v}"
           [ "$ver" = "$cargo_ver" ] || { echo "tag $tag does not match Cargo.toml version $cargo_ver" >&2; exit 1; }
+
+          tag_peeled=$(git ls-remote --tags origin "refs/tags/${tag}^{}" | awk '{print $1}')
+          tag_direct=$(git ls-remote --tags origin "refs/tags/${tag}" | awk '{print $1}')
+          existing_tag_sha="${tag_peeled:-$tag_direct}"
+          if [ -n "$existing_tag_sha" ] && [ "$existing_tag_sha" != "$GITHUB_SHA" ]; then
+            echo "existing tag $tag points to $existing_tag_sha, expected $GITHUB_SHA" >&2
+            exit 1
+          fi
 
           if [ -n "$NOTES_DIR" ] && [ ! -f "$NOTES_DIR/$ver.md" ]; then
             echo "missing $NOTES_DIR/$ver.md" >&2; exit 1
@@ -170,6 +232,16 @@ jobs:
             echo "matrix=$matrix"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Verify green CI run on HEAD
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW: ${{ inputs.require-green-workflow }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || { echo "invalid workflow filename: $WORKFLOW" >&2; exit 1; }
+          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW/runs?head_sha=$GITHUB_SHA&status=success" --jq '.total_count')
+          [ "${n:-0}" -gt 0 ] || { echo "no green $WORKFLOW run for $GITHUB_SHA; run CI first" >&2; exit 1; }
+
   build:
     needs: check-tag
     strategy:
@@ -193,7 +265,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: myelum/ci/actions/setup-rust@b46b36677a6b82552d689d9968d602b24a839fb0
+      - uses: myelum/ci/actions/setup-rust@5a51ad37b7cd1031295e68a82d0de6ff6a5131d4
         with:
           toolchain: ${{ inputs.toolchain }}
           targets: ${{ matrix.target }}
@@ -265,6 +337,7 @@ jobs:
           "archive=out/$archive" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: inputs.attest
         with:
           subject-path: ${{ runner.os == 'Windows' && steps.stage_win.outputs.archive || steps.stage_unix.outputs.archive }}
 

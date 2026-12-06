@@ -1,4 +1,4 @@
-# Self-check CI for myelum/ci: actionlint, supply-chain pin audit, and hygiene-gate dogfooding.
+# Self-check CI for myelum/ci: actionlint, structural YAML 40-SHA pin audit, and hygiene-gate dogfooding.
 name: ci
 
 on:
@@ -38,13 +38,14 @@ jobs:
       - name: Run actionlint
         run: actionlint -color
 
-      - name: Verify 40-SHA pinning and forbidden patterns
+      - name: Verify structural 40-SHA pinning and forbidden patterns
         run: |
+          set -euo pipefail
+          python3 -c 'import yaml' 2>/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml; }
           python3 - <<'PY'
-          import pathlib, re, sys
+          import pathlib, re, sys, yaml
 
           errors = []
-          uses_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
           sha_ref_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$")
           forbidden = [
               re.compile(r"Invoke" + r"-Expression"),
@@ -52,30 +53,49 @@ jobs:
               re.compile(r"lazy" + r"sheet", re.I),
           ]
 
-          paths = sorted(
-              list(pathlib.Path(".github").rglob("*.yml"))
-              + list(pathlib.Path("actions").rglob("*.yml"))
-              + [pathlib.Path("README.md"), pathlib.Path("LICENSE-MIT")]
+          def walk_uses(node, path, loc="root"):
+              if isinstance(node, dict):
+                  for k, v in node.items():
+                      key_loc = f"{loc}.{k}"
+                      if k == "uses":
+                          if not isinstance(v, str):
+                              errors.append(f"{path} ({key_loc}): non-string uses value")
+                          else:
+                              ref = v.strip()
+                              if not ref.startswith("./") and not sha_ref_re.match(ref):
+                                  errors.append(f"{path} ({key_loc}): unpinned uses reference: {ref}")
+                      else:
+                          walk_uses(v, path, key_loc)
+              elif isinstance(node, list):
+                  for idx, item in enumerate(node):
+                      walk_uses(item, path, f"{loc}[{idx}]")
+
+          yaml_files = sorted(
+              [p for root in (pathlib.Path(".github"), pathlib.Path("actions"))
+               for ext in ("*.yml", "*.yaml")
+               for p in root.rglob(ext) if p.is_file()]
           )
-          for path in paths:
+          text_files = sorted(
+              set(yaml_files + [pathlib.Path("README.md"), pathlib.Path("LICENSE-MIT")])
+          )
+
+          for path in text_files:
               if not path.is_file():
                   continue
-              for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+              text = path.read_text(encoding="utf-8")
+              for lineno, line in enumerate(text.splitlines(), 1):
                   for pat in forbidden:
                       if pat.search(line):
                           errors.append(f"{path}:{lineno}: forbidden pattern matched")
-                  if path.suffix == ".yml":
-                      m = uses_re.match(line)
-                      if m:
-                          ref = m.group(1)
-                          if not ref.startswith("./") and not sha_ref_re.match(ref):
-                              errors.append(f"{path}:{lineno}: unpinned uses reference: {ref}")
+              if path in yaml_files:
+                  doc = yaml.safe_load(text)
+                  walk_uses(doc, path)
 
           if errors:
               for e in errors:
                   print(f"::error::{e}")
               sys.exit(1)
-          print(f"Verified {len(paths)} files: all external uses: are 40-char SHA pinned and zero forbidden patterns found.")
+          print(f"Verified {len(yaml_files)} YAML files structurally ({len(text_files)} total files): all external uses: are 40-char SHA pinned and zero forbidden patterns found.")
           PY
 
   hygiene:

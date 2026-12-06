@@ -50,7 +50,7 @@ on:
         type: string
         default: ""
       extra-env-json:
-        description: "Optional JSON object of extra environment variables exported in build and test jobs"
+        description: "Optional JSON object of allowlisted app/test env vars (NAVO_*, VANE_*, ENGRAM_*, MYELUM_*, PDFIUM_*, NEXTEST_*, RUST_LOG, RUST_BACKTRACE)"
         required: false
         type: string
         default: "{}"
@@ -93,7 +93,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: myelum/ci/actions/setup-rust@b46b36677a6b82552d689d9968d602b24a839fb0
+      - uses: myelum/ci/actions/setup-rust@5a51ad37b7cd1031295e68a82d0de6ff6a5131d4
         with:
           toolchain: ${{ inputs.toolchain }}
           components: clippy
@@ -168,19 +168,7 @@ jobs:
           DEV_DEBUG: ${{ inputs.dev-debug }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $blockedExact = @(
-            'PATH', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER',
-            'CARGO_HOME', 'RUSTUP_HOME', 'HOME', 'USERPROFILE',
-            'RUNNER_TEMP', 'RUNNER_TOOL_CACHE', 'NODE_OPTIONS',
-            'BASH_ENV', 'ENV', 'PSMODULEPATH', 'COMSPEC', 'PATHEXT'
-          )
-          function Write-SafeGitHubEnv([string]$Key, [string]$Val) {
-            if ($Key -cnotmatch '^[A-Z_][A-Z0-9_]*$') {
-              throw "Invalid environment variable name: $Key"
-            }
-            if ($blockedExact -contains $Key -or $Key -cmatch '^(LD_|DYLD_|GITHUB_|ACTIONS_|RUNNER_)') {
-              throw "Refusing to export restricted environment variable: $Key"
-            }
+          function Write-GitHubEnvHeredoc([string]$Key, [string]$Val) {
             if ($Val -match '[\r\n\0]') {
               throw "Refusing multiline or NUL value for environment variable: $Key"
             }
@@ -191,8 +179,8 @@ jobs:
             if ($env:DEV_DEBUG -notmatch '^[A-Za-z0-9_-]+$') {
               throw "Invalid dev-debug value: $env:DEV_DEBUG"
             }
-            Write-SafeGitHubEnv 'CARGO_PROFILE_DEV_DEBUG' $env:DEV_DEBUG
-            Write-SafeGitHubEnv 'CARGO_PROFILE_TEST_DEBUG' $env:DEV_DEBUG
+            Write-GitHubEnvHeredoc 'CARGO_PROFILE_DEV_DEBUG' $env:DEV_DEBUG
+            Write-GitHubEnvHeredoc 'CARGO_PROFILE_TEST_DEBUG' $env:DEV_DEBUG
           }
           if (-not [string]::IsNullOrWhiteSpace($env:EXTRA_ENV_JSON)) {
             $map = $env:EXTRA_ENV_JSON | ConvertFrom-Json -NoEnumerate
@@ -201,12 +189,17 @@ jobs:
                 throw 'extra-env-json must be a JSON object'
               }
               foreach ($prop in $map.PSObject.Properties) {
-                Write-SafeGitHubEnv ([string]$prop.Name) ([string]$prop.Value)
+                $k = [string]$prop.Name
+                $v = [string]$prop.Value
+                if ($k -cnotmatch '^((NAVO|VANE|ENGRAM|MYELUM|PDFIUM|NEXTEST)_[A-Z0-9_]+|RUST_LOG|RUST_BACKTRACE)$') {
+                  throw "Disallowed extra-env-json key (only NAVO_*, VANE_*, ENGRAM_*, MYELUM_*, PDFIUM_*, NEXTEST_*, RUST_LOG, RUST_BACKTRACE are permitted): $k"
+                }
+                Write-GitHubEnvHeredoc $k $v
               }
             }
           }
 
-      - uses: myelum/ci/actions/setup-rust@b46b36677a6b82552d689d9968d602b24a839fb0
+      - uses: myelum/ci/actions/setup-rust@5a51ad37b7cd1031295e68a82d0de6ff6a5131d4
         with:
           toolchain: ${{ inputs.toolchain }}
           use-lld: ${{ inputs.use-lld }}
@@ -337,19 +330,7 @@ jobs:
           DEV_DEBUG: ${{ inputs.dev-debug }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $blockedExact = @(
-            'PATH', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER',
-            'CARGO_HOME', 'RUSTUP_HOME', 'HOME', 'USERPROFILE',
-            'RUNNER_TEMP', 'RUNNER_TOOL_CACHE', 'NODE_OPTIONS',
-            'BASH_ENV', 'ENV', 'PSMODULEPATH', 'COMSPEC', 'PATHEXT'
-          )
-          function Write-SafeGitHubEnv([string]$Key, [string]$Val) {
-            if ($Key -cnotmatch '^[A-Z_][A-Z0-9_]*$') {
-              throw "Invalid environment variable name: $Key"
-            }
-            if ($blockedExact -contains $Key -or $Key -cmatch '^(LD_|DYLD_|GITHUB_|ACTIONS_|RUNNER_)') {
-              throw "Refusing to export restricted environment variable: $Key"
-            }
+          function Write-GitHubEnvHeredoc([string]$Key, [string]$Val) {
             if ($Val -match '[\r\n\0]') {
               throw "Refusing multiline or NUL value for environment variable: $Key"
             }
@@ -360,8 +341,8 @@ jobs:
             if ($env:DEV_DEBUG -notmatch '^[A-Za-z0-9_-]+$') {
               throw "Invalid dev-debug value: $env:DEV_DEBUG"
             }
-            Write-SafeGitHubEnv 'CARGO_PROFILE_DEV_DEBUG' $env:DEV_DEBUG
-            Write-SafeGitHubEnv 'CARGO_PROFILE_TEST_DEBUG' $env:DEV_DEBUG
+            Write-GitHubEnvHeredoc 'CARGO_PROFILE_DEV_DEBUG' $env:DEV_DEBUG
+            Write-GitHubEnvHeredoc 'CARGO_PROFILE_TEST_DEBUG' $env:DEV_DEBUG
           }
           if (-not [string]::IsNullOrWhiteSpace($env:EXTRA_ENV_JSON)) {
             $map = $env:EXTRA_ENV_JSON | ConvertFrom-Json -NoEnumerate
@@ -370,7 +351,12 @@ jobs:
                 throw 'extra-env-json must be a JSON object'
               }
               foreach ($prop in $map.PSObject.Properties) {
-                Write-SafeGitHubEnv ([string]$prop.Name) ([string]$prop.Value)
+                $k = [string]$prop.Name
+                $v = [string]$prop.Value
+                if ($k -cnotmatch '^((NAVO|VANE|ENGRAM|MYELUM|PDFIUM|NEXTEST)_[A-Z0-9_]+|RUST_LOG|RUST_BACKTRACE)$') {
+                  throw "Disallowed extra-env-json key (only NAVO_*, VANE_*, ENGRAM_*, MYELUM_*, PDFIUM_*, NEXTEST_*, RUST_LOG, RUST_BACKTRACE are permitted): $k"
+                }
+                Write-GitHubEnvHeredoc $k $v
               }
             }
           }
@@ -426,7 +412,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: myelum/ci/actions/setup-rust@b46b36677a6b82552d689d9968d602b24a839fb0
+      - uses: myelum/ci/actions/setup-rust@5a51ad37b7cd1031295e68a82d0de6ff6a5131d4
         with:
           toolchain: ${{ inputs.toolchain }}
           cache-key: win-release

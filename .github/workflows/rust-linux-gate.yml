@@ -71,7 +71,7 @@ jobs:
           if [ "$USE_XTASK" = "true" ] || [ -f taplo.toml ]; then tools+=("taplo@0.10.0"); fi
           IFS=,; echo "list=${tools[*]}" >> "$GITHUB_OUTPUT"
 
-      - uses: myelum/ci/actions/setup-rust@b46b36677a6b82552d689d9968d602b24a839fb0
+      - uses: myelum/ci/actions/setup-rust@5a51ad37b7cd1031295e68a82d0de6ff6a5131d4
         with:
           toolchain: ${{ inputs.toolchain }}
           components: ${{ inputs.coverage && 'rustfmt, clippy, llvm-tools' || 'rustfmt, clippy' }}

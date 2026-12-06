@@ -1,11 +1,11 @@
-# Reusable hygiene gate (myelum/ci): commit identity, private key guard, personal OS path guard, optional plans guard.
+# Reusable hygiene gate (myelum/ci): commit identity, commit-range & tree private key / personal path guards, optional plans guard.
 name: hygiene-gate
 
 on:
   workflow_call:
     inputs:
       check-plans:
-        description: "Fail if tracked files contain internal planning, handoff, or audit scratch docs"
+        description: "Fail if tracked files or commits in range contain internal planning, handoff, or audit scratch docs"
         required: false
         type: boolean
         default: false
@@ -29,7 +29,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check commit identity, secrets, and personal paths
+      - name: Check commit identity, commit-range diffs, and tracked tree
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -45,7 +45,7 @@ jobs:
 
           errors = []
 
-          # 1. Commit author/committer identity guard
+          # 1. Determine commit range
           allowed_identities = {
               ("trykA123", "35038870+trykA123@users.noreply.github.com"),
               ("dependabot[bot]", "49699333+dependabot[bot]@users.noreply.github.com"),
@@ -58,21 +58,24 @@ jobs:
           push_before = os.environ.get("PUSH_BEFORE", "")
           max_commits = max(1, int(os.environ.get("MAX_COMMITS", "50") or "50"))
 
-          rev_args = ["git", "log", "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce"]
-          if event == "pull_request" and pr_base and subprocess.run(
-              ["git", "cat-file", "-e", f"{pr_base}^{{commit}}"],
-              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-          ).returncode == 0:
-              rev_args.append(f"{pr_base}..HEAD")
-          elif event == "push" and push_before and set(push_before) != {"0"} and subprocess.run(
-              ["git", "cat-file", "-e", f"{push_before}^{{commit}}"],
-              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-          ).returncode == 0:
-              rev_args.append(f"{push_before}..HEAD")
-          else:
-              rev_args.extend(["-n", str(max_commits), "HEAD"])
+          def commit_exists(ref: str) -> bool:
+              return bool(ref) and subprocess.run(
+                  ["git", "cat-file", "-e", f"{ref}^{{commit}}"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              ).returncode == 0
 
-          out = subprocess.check_output(rev_args, text=True)
+          if event == "pull_request" and commit_exists(pr_base):
+              rev_spec = [f"{pr_base}..HEAD"]
+          elif event == "push" and push_before and set(push_before) != {"0"} and commit_exists(push_before):
+              rev_spec = [f"{push_before}..HEAD"]
+          else:
+              rev_spec = ["-n", str(max_commits), "HEAD"]
+
+          out = subprocess.check_output(
+              ["git", "log", "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce", *rev_spec],
+              text=True,
+          )
           checked_commits = 0
           for line in out.splitlines():
               if not line.strip():
@@ -84,17 +87,69 @@ jobs:
               if (cn, ce) not in allowed_identities and (cn, ce) != allowed_web_committer:
                   errors.append(f"commit {sha[:12]}: disallowed committer identity ({cn})")
 
-          # 2. Content scan across tracked files (patterns built dynamically to avoid self-matching)
+          # 2. Content detectors (patterns built dynamically to avoid self-matching)
           priv_key_re = re.compile(r"-----" + r"BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY" + r"-----")
-          linux_home_re = re.compile(r"(?:^|[^A-Za-z0-9_])/" + r"ho" + r"me/(?!runner/|user/|example/|placeholder/|nobody/)([A-Za-z0-9._-]+)/")
-          macos_home_re = re.compile(r"(?:^|[^A-Za-z0-9_])/" + r"Us" + r"ers/(?!runner/|user/|example/|Shared/)([A-Za-z0-9._-]+)/")
-          win_home_re = re.compile(r"(?i)\bC:(?:\\|/)+" + r"Us" + r"ers(?:\\|/)+(?!runneradmin\b|Public\b|Default\b|user\b|example\b)([A-Za-z0-9._-]+)(?:\\|/)+")
+          linux_home_re = re.compile(
+              r"(?:^|[^A-Za-z0-9_])/" + r"ho" + r"me/"
+              r"(?!(?:runner|user|example|placeholder|nobody)(?:$|[^A-Za-z0-9._-]))"
+              r"([A-Za-z0-9._-]+)(?:$|[^A-Za-z0-9._-])"
+          )
+          macos_home_re = re.compile(
+              r"(?:^|[^A-Za-z0-9_])/" + r"Us" + r"ers/"
+              r"(?!(?:runner|user|example|Shared)(?:$|[^A-Za-z0-9._-]))"
+              r"([A-Za-z0-9._-]+)(?:$|[^A-Za-z0-9._-])"
+          )
+          win_home_re = re.compile(
+              r"(?i)(?:^|[^A-Za-z0-9_])C:(?:\\|/)+" + r"Us" + r"ers(?:\\|/)+"
+              r"(?!(?:runneradmin|Public|Default|user|example)(?:$|[^A-Za-z0-9._-]))"
+              r"([A-Za-z0-9._-]+)(?:$|[^A-Za-z0-9._-])"
+          )
           homelab_mnt_re = re.compile(r"/" + r"mn" + r"t/[A-Za-z0-9._-]+/" + r"home" + r"lab\b")
-
-          tracked = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          plan_path_re = re.compile(
+              r"(?i)(^|/)(plans/|docs/plans/|.*[.]plan\.md$|BATTLE_PLAN[^/]*\.md$|HANDOFF[^/]*\.md$)"
+          )
           check_plans = os.environ.get("CHECK_PLANS", "false").lower() == "true"
-          plan_path_re = re.compile(r"(?i)(^|/)(plans/|docs/plans/|.*[.]plan\.md$|BATTLE_PLAN[^/]*\.md$|HANDOFF[^/]*\.md$)")
 
+          def scan_line(label: str, line: str) -> None:
+              if priv_key_re.search(line):
+                  errors.append(f"{label}: private key material detected")
+              if linux_home_re.search(line):
+                  errors.append(f"{label}: personal Linux home path detected")
+              if macos_home_re.search(line):
+                  errors.append(f"{label}: personal macOS user path detected")
+              if win_home_re.search(line):
+                  errors.append(f"{label}: personal Windows user path detected")
+              if homelab_mnt_re.search(line):
+                  errors.append(f"{label}: local homelab mount path detected")
+
+          # 3. Scan added lines across every commit in the pushed/PR range (catches add-then-remove leaks)
+          diff_proc = subprocess.Popen(
+              ["git", "log", "-p", "--no-color", "--unified=0", "--format=COMMIT %H", *rev_spec],
+              stdout=subprocess.PIPE,
+              text=True,
+              errors="ignore",
+          )
+          cur_commit = ""
+          cur_file = ""
+          checked_added_lines = 0
+          assert diff_proc.stdout is not None
+          for raw_line in diff_proc.stdout:
+              line = raw_line.rstrip("\r\n")
+              if line.startswith("COMMIT "):
+                  cur_commit = line[7:19]
+                  cur_file = ""
+              elif line.startswith("+++ b/"):
+                  cur_file = line[6:]
+                  if check_plans and plan_path_re.search(cur_file):
+                      errors.append(f"commit {cur_commit} ({cur_file}): internal plan/handoff document disallowed when check-plans=true")
+              elif line.startswith("+") and not line.startswith("+++"):
+                  checked_added_lines += 1
+                  scan_line(f"commit {cur_commit} ({cur_file})", line[1:])
+          if diff_proc.wait() != 0:
+              sys.exit(f"git log -p failed with code {diff_proc.returncode}")
+
+          # 4. Scan final tracked tree
+          tracked = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
           checked_files = 0
           for raw_path in tracked:
               if not raw_path:
@@ -114,22 +169,23 @@ jobs:
                   continue
               text = blob.decode("utf-8", errors="ignore")
               for lineno, line in enumerate(text.splitlines(), 1):
-                  if priv_key_re.search(line):
-                      errors.append(f"{path}:{lineno}: private key material detected")
-                  if linux_home_re.search(line):
-                      errors.append(f"{path}:{lineno}: personal Linux home path detected")
-                  if macos_home_re.search(line):
-                      errors.append(f"{path}:{lineno}: personal macOS user path detected")
-                  if win_home_re.search(line):
-                      errors.append(f"{path}:{lineno}: personal Windows user path detected")
-                  if homelab_mnt_re.search(line):
-                      errors.append(f"{path}:{lineno}: local homelab mount path detected")
+                  scan_line(f"{path}:{lineno}", line)
 
-          print(f"hygiene-gate: checked {checked_commits} commits and {checked_files} tracked files")
+          print(
+              f"hygiene-gate: checked {checked_commits} commits "
+              f"({checked_added_lines} added lines) and {checked_files} tracked files"
+          )
           if errors:
-              for err in errors[:100]:
-                  print(f"::error::{err}")
-              if len(errors) > 100:
-                  print(f"::error::... and {len(errors) - 100} more hygiene violations")
+              seen = set()
+              emitted = 0
+              for err in errors:
+                  if err in seen:
+                      continue
+                  seen.add(err)
+                  if emitted < 100:
+                      print(f"::error::{err}")
+                      emitted += 1
+              if len(seen) > 100:
+                  print(f"::error::... and {len(seen) - 100} more hygiene violations")
               sys.exit(1)
           PY

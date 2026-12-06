@@ -10,11 +10,11 @@ Callers pin every workflow and action to a full 40-char commit SHA (Dependabot k
 | --- | --- | --- |
 | `.github/workflows/rust-windows-check.yml` | Reusable workflow | Parallel Windows `clippy -D warnings`, build-once `cargo nextest archive`, `N` hash-partitioned Windows test shards, allowlisted `.github/scripts/*.ps1` pre-archive hook, optional targeted `-p` mode on non-`main` branches, optional release preview artifact |
 | `.github/workflows/rust-linux-gate.yml` | Reusable workflow | Linux `fmt`, `clippy`, `taplo` (if `taplo.toml`), `typos` (if `typos.toml`), `cargo deny` (if `deny.toml`), `cargo audit`, `nextest`, doc-tests — or `cargo xtask gate [--coverage]` (`linux-deps: false` by default) |
-| `.github/workflows/rust-windows-release.yml` | Reusable workflow | `main`-only & semver tag guard, green-CI check (or `full-checks`), `cargo auditable` release build, `cargo audit bin`, PDB zip + `SHA256SUMS.txt`, `actions/attest-build-provenance`, environment-gated publish, release retention (default: keep 5) |
-| `.github/workflows/rust-cli-release.yml` | Reusable workflow | `main` or `vX.Y.Z` tag guard, matrix CLI builds (`x86_64-unknown-linux-gnu`, optional `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`), `cargo auditable` + `cargo audit bin`, `SHA256SUMS.txt`, `actions/attest-build-provenance`, environment-gated GitHub Release publish |
-| `.github/workflows/hygiene-gate.yml` | Reusable workflow | Fast Linux check verifying commit author/committer identity, blocking private key blocks and personal OS paths, and optional `check-plans` internal-doc guard |
-| `.github/workflows/ci.yml` | Self-check workflow | Runs pinned `actionlint`, verifies 40-SHA pinning / forbidden patterns, and dogfoods `hygiene-gate.yml` |
-| `actions/setup-rust/action.yml` | Composite action | Resolves toolchain (input or `rust-toolchain.toml`), exports `CARGO_INCREMENTAL=0`, installs optional targets/components, optionally configures bundled `rust-lld` as `lld-link` on Windows or desktop libs on Linux, restores/saves shared `Swatinem/rust-cache`, installs prebuilt tools via `taiki-e/install-action` |
+| `.github/workflows/rust-windows-release.yml` | Reusable workflow | `main`-only & semver tag/SHA guard, mandatory green-CI or `full-checks` gate, `cargo auditable` release build, `cargo audit bin`, PDB zip + `SHA256SUMS.txt`, optional `actions/attest-build-provenance` (`attest: true` default), environment-gated publish, opt-in prefix-scoped release pruning (`keep-releases: 0` default) |
+| `.github/workflows/rust-cli-release.yml` | Reusable workflow | `main` or `vX.Y.Z` tag/SHA guard, mandatory green-CI gate (`require-green-workflow: ci.yml`), matrix CLI builds (`x86_64-unknown-linux-gnu`, optional `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`), `cargo auditable` + `cargo audit bin`, `SHA256SUMS.txt`, optional `actions/attest-build-provenance` (`attest: true` default), environment-gated GitHub Release publish |
+| `.github/workflows/hygiene-gate.yml` | Reusable workflow | Fast Linux check verifying commit author/committer identity, scanning both commit-range diffs and final tracked tree for private key blocks and personal OS/homelab paths, and optional `check-plans` internal-doc guard |
+| `.github/workflows/ci.yml` | Self-check workflow | Runs pinned `actionlint`, structurally verifies 40-SHA pinning across `.yml`/`.yaml` files via `yaml.safe_load`, and dogfoods `hygiene-gate.yml` |
+| `actions/setup-rust/action.yml` | Composite action | Resolves toolchain (input or `rust-toolchain.toml`, exporting `RUSTUP_TOOLCHAIN` when explicitly set), exports `CARGO_INCREMENTAL=0`, installs optional targets/components, optionally configures bundled `rust-lld` as `lld-link` on Windows or desktop libs on Linux, restores/saves shared `Swatinem/rust-cache`, installs prebuilt tools via `taiki-e/install-action` |
 
 ## Cache & Sharding Design
 
@@ -58,13 +58,14 @@ For Linux desktop checks (`navo`, `vane`), call `myelum/ci/.github/workflows/rus
 
 - **Gate:** call `myelum/ci/.github/workflows/rust-linux-gate.yml@<SHA>` (defaults to `linux-deps: false`, runs `fmt`, `clippy`, `deny`, `audit`, `nextest`, doc-tests).
 - **Hygiene:** call `myelum/ci/.github/workflows/hygiene-gate.yml@<SHA>` with `check-plans: true` on public repos.
-- **Release:** call `myelum/ci/.github/workflows/rust-cli-release.yml@<SHA>` with `binary-name: engram` and `targets: '["x86_64-unknown-linux-gnu","aarch64-unknown-linux-gnu"]'`.
+- **Release:** call `myelum/ci/.github/workflows/rust-cli-release.yml@<SHA>` with `binary-name: engram`, `require-green-workflow: ci.yml`, and `targets: '["x86_64-unknown-linux-gnu","aarch64-unknown-linux-gnu"]'` (set `attest: false` on private repos without artifact attestations).
 
 ## Supply-Chain Defaults
 
-- All third-party actions pinned to full 40-char commit SHAs.
+- All third-party actions pinned to full 40-char commit SHAs (structurally enforced in `ci.yml` via `yaml.safe_load`).
 - Zero dynamic shell evaluation: pre-archive hooks only execute allowlisted `.github/scripts/*.ps1` files via PowerShell splatting with validated argument tokens.
-- Hardened `GITHUB_ENV` exports: strict uppercase identifier validation, restricted-key denylist (`PATH`, `LD_*`, `GITHUB_*`, `RUSTC_WRAPPER`, `CARGO_HOME`, `HOME`, `USERPROFILE`, etc.), CR/LF rejection, and cryptographic random heredoc delimiters.
+- Hardened `GITHUB_ENV` exports: `extra-env-json` permits only explicit non-execution app/test keys (`NAVO_*`, `VANE_*`, `ENGRAM_*`, `MYELUM_*`, `PDFIUM_*`, `NEXTEST_*`, `RUST_LOG`, `RUST_BACKTRACE`), rejects CR/LF/NUL values, and writes with cryptographic random heredoc delimiters.
+- Mandatory green CI gate before publishing releases, peeled remote tag SHA verification, and opt-in prefix-scoped release pruning (`keep-releases: 0` default).
 - Least-privilege `permissions:` per job (`contents: read` by default; `id-token: write` + `attestations: write` only on release build; `contents: write` only on `publish`).
 - Automatic `cargo deny check` whenever `deny.toml` is present, plus `cargo auditable` + `cargo audit bin` on release executables.
 

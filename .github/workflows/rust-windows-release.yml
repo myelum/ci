@@ -1,11 +1,11 @@
-# Reusable Windows release pipeline (myelum/ci): tag/main guard, optional gate, auditable build, attestation, publish and retention.
+# Reusable Windows release pipeline (myelum/ci): tag/main guard, mandatory gate, auditable build, attestation, publish and opt-in retention.
 name: rust-windows-release
 
 on:
   workflow_call:
     inputs:
       tag:
-        description: "Release tag vX.Y.Z[-pre] (empty reads workspace version from Cargo.toml)"
+        description: "Release tag vX.Y.Z[-pre] (empty reads package/workspace version from Cargo.toml)"
         required: false
         type: string
         default: ""
@@ -41,6 +41,11 @@ on:
         required: false
         type: boolean
         default: false
+      attest:
+        description: "Generate GitHub build provenance attestation (set false on private repos without artifact attestations)"
+        required: false
+        type: boolean
+        default: true
       dry-run:
         description: "Build, verify and attest without publishing a GitHub release"
         required: false
@@ -52,10 +57,10 @@ on:
         type: boolean
         default: true
       keep-releases:
-        description: "Number of newest matching releases to keep (0 disables pruning)"
+        description: "Opt-in retention: keep N newest releases matching asset-prefix (0 disables pruning)"
         required: false
         type: number
-        default: 5
+        default: 0
       notes-dir:
         description: "Optional folder containing <version>.md release notes (e.g. release-notes)"
         required: false
@@ -93,30 +98,88 @@ jobs:
         env:
           REF: ${{ github.ref }}
         run: |
-          [ "$REF" = "refs/heads/main" ] || { echo "releases run from main only (ref: $REF)"; exit 1; }
+          [ "$REF" = "refs/heads/main" ] || { echo "releases run from main only (ref: $REF)" >&2; exit 1; }
+
+      - name: Require green CI gate or full-checks
+        if: inputs.require-green-workflow == '' && !inputs.full-checks
+        run: |
+          echo "refusing to publish without a CI gate: set require-green-workflow or full-checks=true" >&2
+          exit 1
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Resolve and validate tag, notes and unused release
+      - name: Resolve and validate tag, version, existing tag SHA, notes and unused release
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PKG: ${{ inputs.package }}
+          INPUT_PREFIX: ${{ inputs.asset-prefix }}
           DRY_RUN: ${{ inputs.dry-run }}
           NOTES_DIR: ${{ inputs.notes-dir }}
         run: |
           set -euo pipefail
-          cargo_ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
-          [ -n "$cargo_ver" ] || { echo "could not read version from Cargo.toml"; exit 1; }
+          [[ "$INPUT_PKG" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "invalid package: $INPUT_PKG" >&2; exit 1; }
+          [[ "$INPUT_PREFIX" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid asset-prefix: $INPUT_PREFIX" >&2; exit 1; }
+
+          cargo_ver=$(python3 - <<'PY'
+          import glob, os, pathlib, sys, tomllib
+
+          root = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ws_ver = root.get("workspace", {}).get("package", {}).get("version")
+          target_pkg = os.environ.get("INPUT_PKG", "").strip()
+
+          def resolve_ver(manifest):
+              pkg = manifest.get("package") or {}
+              ver = pkg.get("version")
+              if isinstance(ver, str) and ver:
+                  return ver
+              if isinstance(ver, dict) and ver.get("workspace") is True and isinstance(ws_ver, str) and ws_ver:
+                  return ws_ver
+              return None
+
+          resolved = None
+          if target_pkg:
+              if (root.get("package") or {}).get("name") == target_pkg:
+                  resolved = resolve_ver(root)
+              if not resolved:
+                  for pattern in root.get("workspace", {}).get("members", []):
+                      for member_dir in sorted(glob.glob(pattern)):
+                          toml_path = pathlib.Path(member_dir) / "Cargo.toml"
+                          if not toml_path.is_file():
+                              continue
+                          manifest = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+                          if (manifest.get("package") or {}).get("name") == target_pkg:
+                              resolved = resolve_ver(manifest)
+                              break
+                      if resolved:
+                          break
+          if not resolved:
+              resolved = resolve_ver(root) or (ws_ver if isinstance(ws_ver, str) else None)
+          if not resolved:
+              sys.exit(f"could not resolve version for package '{target_pkg}' from Cargo.toml")
+          print(resolved)
+          PY
+          )
+
           tag="${INPUT_TAG:-v$cargo_ver}"
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "bad tag: $tag"; exit 1; }
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "bad tag: $tag" >&2; exit 1; }
           ver="${tag#v}"
-          [ "$ver" = "$cargo_ver" ] || { echo "tag $tag does not match Cargo.toml version $cargo_ver"; exit 1; }
+          [ "$ver" = "$cargo_ver" ] || { echo "tag $tag does not match Cargo.toml version $cargo_ver" >&2; exit 1; }
+
+          tag_peeled=$(git ls-remote --tags origin "refs/tags/${tag}^{}" | awk '{print $1}')
+          tag_direct=$(git ls-remote --tags origin "refs/tags/${tag}" | awk '{print $1}')
+          existing_tag_sha="${tag_peeled:-$tag_direct}"
+          if [ -n "$existing_tag_sha" ] && [ "$existing_tag_sha" != "$GITHUB_SHA" ]; then
+            echo "existing tag $tag points to $existing_tag_sha, expected $GITHUB_SHA" >&2
+            exit 1
+          fi
+
           if [ -n "$NOTES_DIR" ] && [ ! -f "$NOTES_DIR/$ver.md" ]; then
-            echo "missing $NOTES_DIR/$ver.md"; exit 1
+            echo "missing $NOTES_DIR/$ver.md" >&2; exit 1
           fi
           if [ "$DRY_RUN" != "true" ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "release $tag exists"; exit 1
+            echo "release $tag exists" >&2; exit 1
           fi
           {
             echo "tag=$tag"
@@ -130,8 +193,9 @@ jobs:
           WORKFLOW: ${{ inputs.require-green-workflow }}
         run: |
           set -euo pipefail
+          [[ "$WORKFLOW" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || { echo "invalid workflow filename: $WORKFLOW" >&2; exit 1; }
           n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW/runs?head_sha=$GITHUB_SHA&status=success" --jq '.total_count')
-          [ "${n:-0}" -gt 0 ] || { echo "no green $WORKFLOW run for $GITHUB_SHA; pass full-checks=true or run it first"; exit 1; }
+          [ "${n:-0}" -gt 0 ] || { echo "no green $WORKFLOW run for $GITHUB_SHA; pass full-checks=true or run it first" >&2; exit 1; }
 
   gate-windows:
     needs: check-tag
@@ -141,7 +205,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: myelum/ci/actions/setup-rust@b46b36677a6b82552d689d9968d602b24a839fb0
+      - uses: myelum/ci/actions/setup-rust@5a51ad37b7cd1031295e68a82d0de6ff6a5131d4
         with:
           toolchain: ${{ inputs.toolchain }}
           components: clippy
@@ -188,7 +252,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: myelum/ci/actions/setup-rust@b46b36677a6b82552d689d9968d602b24a839fb0
+      - uses: myelum/ci/actions/setup-rust@5a51ad37b7cd1031295e68a82d0de6ff6a5131d4
         with:
           toolchain: ${{ inputs.toolchain }}
           cache-key: win-release
@@ -236,6 +300,7 @@ jobs:
           "paths<<$delim`n$($paths -join "`n")`n$delim" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: inputs.attest
         with:
           subject-path: ${{ steps.stage.outputs.paths }}
 
@@ -260,6 +325,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.check-tag.outputs.tag }}
       VERSION: ${{ needs.check-tag.outputs.version }}
+      ASSET_PREFIX: ${{ inputs.asset-prefix }}
       TITLE_PREFIX: ${{ inputs.release-title-prefix }}
       PRERELEASE: ${{ inputs.prerelease }}
       KEEP_RELEASES: ${{ inputs.keep-releases }}
@@ -281,7 +347,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t assets < out/assets.txt
-          [ "${#assets[@]}" -gt 0 ] || { echo "assets.txt is empty"; exit 1; }
+          [ "${#assets[@]}" -gt 0 ] || { echo "assets.txt is empty" >&2; exit 1; }
           files=()
           for a in "${assets[@]}"; do files+=("out/$a"); done
           files+=("out/SHA256SUMS.txt")
@@ -296,13 +362,21 @@ jobs:
           fi
           gh "${args[@]}"
 
-      - name: Keep newest releases
+      - name: Prune older releases matching asset-prefix (opt-in)
         if: inputs.keep-releases > 0
         run: |
           set -euo pipefail
-          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
-            --jq 'map(select(.tagName | test("^((alpha|beta)-|v[0-9])"))) | sort_by(.createdAt) | reverse | .[(env.KEEP_RELEASES | tonumber):] | .[].tagName' |
-          while read -r old; do
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | \
+            jq -r --arg prefix "${ASSET_PREFIX}-" --argjson keep "$KEEP_RELEASES" '
+              map(select(
+                (.draft | not)
+                and (.tag_name | test("^((alpha|beta)-|v[0-9])"))
+                and ((.assets | length) > 0)
+                and any(.assets[]; .name | startswith($prefix))
+              ))
+              | sort_by(.created_at) | reverse | .[$keep:] | .[].tag_name
+            ' |
+          while IFS= read -r old; do
             [ -n "$old" ] && gh release delete "$old" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
           done
 
