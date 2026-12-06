@@ -69,6 +69,21 @@ on:
         required: false
         type: number
         default: 14
+      run-xtask-static:
+        description: "Run `cargo fmt --all -- --check` and `cargo xtask static --windows` in the clippy job"
+        required: false
+        type: boolean
+        default: false
+      build-bin:
+        description: "Optional space-separated package names to build with --locked and upload as vm-bin-<sha>"
+        required: false
+        type: string
+        default: ""
+      build-profile:
+        description: "Cargo profile for build-bin (debug or release)"
+        required: false
+        type: string
+        default: "debug"
 
 permissions:
   contents: read
@@ -96,15 +111,25 @@ jobs:
       - uses: myelum/ci/actions/setup-rust@5a51ad37b7cd1031295e68a82d0de6ff6a5131d4
         with:
           toolchain: ${{ inputs.toolchain }}
-          components: clippy
+          components: ${{ inputs.run-xtask-static && 'rustfmt, clippy' || 'clippy' }}
           cache-key: win-clippy
+
+      - name: Run Windows-safe static checks (fmt + policy)
+        if: inputs.run-xtask-static
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & cargo xtask static --windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run clippy
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $args = [Collections.Generic.List[string]]::new()
-          $args.Add('clippy')
+          $args.AddRange([string[]]@('clippy', '--locked'))
           $pkgs = ($env:INPUT_PACKAGES -split '\s+' | Where-Object { $_ })
           if ($pkgs.Count -gt 0) {
             foreach ($p in $pkgs) {
@@ -126,6 +151,8 @@ jobs:
       shards: ${{ steps.plan.outputs.shards }}
       shard_count: ${{ steps.plan.outputs.shard_count }}
       run_shards: ${{ steps.plan.outputs.run_shards }}
+      archive_name: ${{ steps.plan.outputs.archive_name }}
+      run_doc_tests: ${{ steps.plan.outputs.run_doc_tests }}
     env:
       INPUT_PACKAGES: ${{ inputs.packages || '' }}
       INPUT_SHARDS: ${{ inputs.shards || 4 }}
@@ -149,6 +176,9 @@ jobs:
           $requested = [int]$env:INPUT_SHARDS
           if ($requested -lt 1 -or $requested -gt 8) { throw "shards must be 1..8, got $requested" }
           $useShards = ($pkgs.Count -eq 0 -and $requested -gt 1)
+          $runDoc = ($pkgs.Count -eq 0)
+          "archive_name=nextest-archive-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "run_doc_tests=$($runDoc.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           if ($useShards) {
             $list = (1..$requested) -join ','
             "shards=[$list]" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -264,11 +294,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $profileArgs = if (Test-Path -LiteralPath '.config/nextest.toml') { @('--profile', 'ci') } else { @() }
-          & cargo nextest archive --workspace @profileArgs --archive-file nextest-archive.tar.zst
+          $hasCiProfile = (Test-Path -LiteralPath '.config/nextest.toml') -and [bool](Select-String -Path '.config/nextest.toml' -Pattern '^\s*\[profile\.ci(\]|\.)' -Quiet)
+          $profileArgs = if ($hasCiProfile) { @('--profile', 'ci') } else { @() }
+          & cargo nextest archive --locked --workspace @profileArgs --archive-file nextest-archive.tar.zst
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not [string]::IsNullOrWhiteSpace($env:BUILD_HOST_EXPR)) {
-            & cargo nextest run --workspace @profileArgs -E $env:BUILD_HOST_EXPR
+            & cargo nextest run --locked --workspace @profileArgs -E $env:BUILD_HOST_EXPR
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
@@ -278,14 +309,15 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $args = [Collections.Generic.List[string]]::new()
-          $args.AddRange([string[]]@('nextest', 'run'))
+          $args.AddRange([string[]]@('nextest', 'run', '--locked'))
           $pkgs = @($env:INPUT_PACKAGES -split '\s+' | Where-Object { $_ })
           if ($pkgs.Count -gt 0) {
             foreach ($p in $pkgs) { $args.Add('-p'); $args.Add($p) }
           } else {
             $args.Add('--workspace')
           }
-          if (Test-Path -LiteralPath '.config/nextest.toml') {
+          $hasCiProfile = (Test-Path -LiteralPath '.config/nextest.toml') -and [bool](Select-String -Path '.config/nextest.toml' -Pattern '^\s*\[profile\.ci(\]|\.)' -Quiet)
+          if ($hasCiProfile) {
             $args.AddRange([string[]]@('--profile', 'ci'))
           } else {
             $args.Add('--no-fail-fast')
@@ -293,10 +325,18 @@ jobs:
           & cargo @args
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Run doc tests (full-workspace mode)
+        if: steps.plan.outputs.run_doc_tests == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & cargo test --locked --workspace --doc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.plan.outputs.run_shards == 'true'
         with:
-          name: nextest-archive-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.plan.outputs.archive_name }}
           path: nextest-archive.tar.zst
           retention-days: 1
           compression-level: 0
@@ -367,7 +407,7 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: nextest-archive-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.build.outputs.archive_name }}
           path: .
 
       - name: Run shard ${{ matrix.shard }} of ${{ needs.build.outputs.shard_count }}
@@ -383,7 +423,8 @@ jobs:
             '--workspace-remap', '.',
             '--partition', "hash:${{ matrix.shard }}/${{ needs.build.outputs.shard_count }}"
           ))
-          if (Test-Path -LiteralPath '.config/nextest.toml') {
+          $hasCiProfile = (Test-Path -LiteralPath '.config/nextest.toml') -and [bool](Select-String -Path '.config/nextest.toml' -Pattern '^\s*\[profile\.ci(\]|\.)' -Quiet)
+          if ($hasCiProfile) {
             $args.AddRange([string[]]@('--profile', 'ci'))
           } else {
             $args.Add('--no-fail-fast')
@@ -422,11 +463,61 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:PKG -notmatch '^[A-Za-z0-9_-]+$') { throw "invalid package name: $env:PKG" }
-          cargo build --release -p $env:PKG
+          cargo build --locked --release -p $env:PKG
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.build-release-pkg }}-${{ github.sha }}
           path: ${{ inputs.release-artifact-path }}
+          retention-days: ${{ inputs.artifact-retention-days }}
+
+  build-vm-bin:
+    if: inputs.build-bin != ''
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      INPUT_BUILD_BIN: ${{ inputs.build-bin }}
+      INPUT_BUILD_PROFILE: ${{ inputs.build-profile }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: myelum/ci/actions/setup-rust@5a51ad37b7cd1031295e68a82d0de6ff6a5131d4
+        with:
+          toolchain: ${{ inputs.toolchain }}
+          use-lld: ${{ inputs.use-lld }}
+          cache-key: win-vm-bin-${{ inputs.build-profile }}
+
+      - name: Build VM binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkgs = @($env:INPUT_BUILD_BIN -split '\s+' | Where-Object { $_ })
+          if ($pkgs.Count -eq 0) { throw 'build-bin has no package names' }
+          if ($env:INPUT_BUILD_PROFILE -notin @('debug', 'release')) {
+            throw "invalid build-profile: $env:INPUT_BUILD_PROFILE"
+          }
+          New-Item -ItemType Directory -Force -Path vm-bin | Out-Null
+          foreach ($p in $pkgs) {
+            if ($p -notmatch '^[A-Za-z0-9_-]+$') { throw "invalid package name: $p" }
+            $cargoArgs = [Collections.Generic.List[string]]::new()
+            $cargoArgs.AddRange([string[]]@('build', '--locked', '-p', $p, '--message-format=json-render-diagnostics'))
+            if ($env:INPUT_BUILD_PROFILE -eq 'release') { $cargoArgs.Add('--release') }
+            $out = & cargo @cargoArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($line in $out) {
+              if (-not $line.StartsWith('{')) { continue }
+              $msg = $line | ConvertFrom-Json
+              if ($msg.reason -eq 'compiler-artifact' -and $msg.executable) {
+                Copy-Item -LiteralPath $msg.executable -Destination vm-bin -Force
+              }
+            }
+          }
+          $built = @(Get-ChildItem -LiteralPath vm-bin -File)
+          if ($built.Count -eq 0) { throw 'build-bin produced no executable artifacts' }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vm-bin-${{ github.sha }}
+          path: vm-bin/*
           retention-days: ${{ inputs.artifact-retention-days }}

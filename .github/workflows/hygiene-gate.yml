@@ -1,4 +1,4 @@
-# Reusable hygiene gate (myelum/ci): commit identity, commit-range & tree private key / personal path guards, optional plans guard.
+# Reusable hygiene gate (myelum/ci): commit identity, plumbing-based commit-range & tree private key / personal path guards, optional plans guard.
 name: hygiene-gate
 
 on:
@@ -10,17 +10,17 @@ on:
         type: boolean
         default: false
       max-commits:
-        description: "Maximum commits to inspect when no explicit push/PR range is available"
+        description: "Maximum commits to inspect on manual workflow_dispatch/schedule runs"
         required: false
         type: number
         default: 50
       extra-allowed-users:
-        description: "Optional comma-separated synthetic test path tokens allowed under home-path checks (max 32)"
+        description: "Optional comma-separated synthetic test path tokens allowed under home-path checks (max 48)"
         required: false
         type: string
         default: ""
       privkey-fixture-paths:
-        description: "Optional comma-separated exact repo-relative paths for secret-scanner test fixtures (max 16)"
+        description: "Optional comma-separated exact repo-relative paths for header-only secret-scanner test fixtures (max 16)"
         required: false
         type: string
         default: ""
@@ -39,11 +39,12 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check commit identity, commit-range diffs, and tracked tree
+      - name: Check commit identity, commit-range blobs, and tracked tree
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           MAX_COMMITS: ${{ inputs.max-commits }}
           CHECK_PLANS: ${{ inputs.check-plans }}
           EXTRA_ALLOWED_USERS: ${{ inputs.extra-allowed-users }}
@@ -57,7 +58,7 @@ jobs:
 
           errors = []
 
-          # 1. Determine commit range
+          # 1. Determine commit list (fail closed on PR/push; reserve max-commits for manual/scheduled runs)
           allowed_identities = {
               ("trykA123", "35038870+trykA123@users.noreply.github.com"),
               ("dependabot[bot]", "49699333+dependabot[bot]@users.noreply.github.com"),
@@ -66,8 +67,9 @@ jobs:
           allowed_web_committer = ("GitHub", "noreply@github.com")
 
           event = os.environ.get("EVENT_NAME", "")
-          pr_base = os.environ.get("PR_BASE_SHA", "")
-          push_before = os.environ.get("PUSH_BEFORE", "")
+          pr_base = os.environ.get("PR_BASE_SHA", "").strip()
+          push_before = os.environ.get("PUSH_BEFORE", "").strip()
+          default_branch = os.environ.get("DEFAULT_BRANCH", "main").strip() or "main"
           max_commits = max(1, int(os.environ.get("MAX_COMMITS", "50") or "50"))
 
           def commit_exists(ref: str) -> bool:
@@ -77,57 +79,75 @@ jobs:
                   stderr=subprocess.DEVNULL,
               ).returncode == 0
 
-          if event == "pull_request" and commit_exists(pr_base):
-              rev_spec = [f"{pr_base}..HEAD"]
-          elif event == "push" and push_before and set(push_before) != {"0"} and commit_exists(push_before):
-              rev_spec = [f"{push_before}..HEAD"]
-          else:
-              rev_spec = ["-n", str(max_commits), "HEAD"]
+          def is_ancestor(older: str, newer: str) -> bool:
+              return subprocess.run(
+                  ["git", "merge-base", "--is-ancestor", older, newer],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              ).returncode == 0
 
-          out = subprocess.check_output(
-              ["git", "log", "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce", *rev_spec],
-              text=True,
-          )
-          checked_commits = 0
-          for line in out.splitlines():
-              if not line.strip():
-                  continue
-              checked_commits += 1
-              sha, an, ae, cn, ce = line.split("\x1f")
+          if event == "pull_request":
+              if not commit_exists(pr_base):
+                  sys.exit(f"::error::hygiene-gate: missing or unreachable pull_request base commit ({pr_base!r})")
+              rev_args = [f"{pr_base}..HEAD"]
+          elif event == "push":
+              if push_before and set(push_before) != {"0"} and commit_exists(push_before) and is_ancestor(push_before, "HEAD"):
+                  rev_args = [f"{push_before}..HEAD"]
+              else:
+                  # New branch or rewritten history: inspect every commit not already on the remote default branch,
+                  # or all reachable commits if the default branch itself is being created/rewritten.
+                  base_ref = f"refs/remotes/origin/{default_branch}"
+                  head_oid = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+                  base_oid = ""
+                  if commit_exists(base_ref):
+                      base_oid = subprocess.check_output(["git", "rev-parse", base_ref], text=True).strip()
+                  if base_oid and base_oid != head_oid:
+                      rev_args = ["HEAD", "--not", base_ref]
+                  else:
+                      rev_args = ["HEAD"]
+          else:
+              rev_args = ["-n", str(max_commits), "HEAD"]
+
+          commits = [
+              c for c in subprocess.check_output(["git", "rev-list", *rev_args], text=True).splitlines() if c.strip()
+          ]
+
+          for sha in commits:
+              meta = subprocess.check_output(
+                  ["git", "show", "-s", "--format=%an%x1f%ae%x1f%cn%x1f%ce", sha],
+                  text=True,
+              ).rstrip("\r\n")
+              an, ae, cn, ce = meta.split("\x1f")
               if (an, ae) not in allowed_identities:
                   errors.append(f"commit {sha[:12]}: disallowed author identity ({an})")
               if (cn, ce) not in allowed_identities and (cn, ce) != allowed_web_committer:
                   errors.append(f"commit {sha[:12]}: disallowed committer identity ({cn})")
 
           # 2. Content detectors (patterns built dynamically to avoid self-matching)
-          priv_key_re = re.compile(r"-----" + r"BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY" + r"-----")
-          linux_home_re = re.compile(
-              r"(?i)(?:^|[^A-Za-z0-9_])/" + r"ho" + r"me/"
-              r"([A-Za-z0-9._-]+)(?:$|[^A-Za-z0-9._-])"
-          )
-          macos_home_re = re.compile(
-              r"(?i)(?:^|[^A-Za-z0-9_])/" + r"Us" + r"ers/"
-              r"([A-Za-z0-9._-]+)(?:$|[^A-Za-z0-9._-])"
-          )
-          win_home_re = re.compile(
-              r"(?i)(?:^|[^A-Za-z0-9_])C:(?:\\|/)+" + r"Us" + r"ers(?:\\|/)+"
-              r"([A-Za-z0-9._-]+)(?:$|[^A-Za-z0-9._-])"
-          )
+          priv_key_begin_re = re.compile(r"-----" + r"BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY" + r"-----")
+          priv_key_end_re = re.compile(r"-----" + r"END ([A-Z0-9 ]+ )?PRIVATE KEY" + r"-----")
+          pem_body_re = re.compile(r"^\s*[A-Za-z0-9+/=]{32,}\s*$")
+
+          # Non-consuming prefix matchers so adjacent paths in one line are all scanned.
+          linux_prefix_re = re.compile(r"(?i)/" + r"ho" + r"me/")
+          macos_prefix_re = re.compile(r"(?i)/" + r"Us" + r"ers/")
+          win_prefix_re = re.compile(r"(?i)(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/)+" + r"Us" + r"ers(?:\\|/)+")
+          # Capture full Unicode/ASCII path component; include a trailing space-separated word when followed by / or \ (e.g. "alice smith/").
+          path_seg_re = re.compile(r"""([^\s/\\'"`<>|;,)\]}]+(?: [^\s/\\'"`<>|;,)\]}]+(?=[/\\]))?)""")
+
           homelab_mnt_re = re.compile(r"/" + r"mn" + r"t/[A-Za-z0-9._-]+/" + r"home" + r"lab\b")
           plan_path_re = re.compile(
               r"(?i)(^|/)(plans/|docs/plans/|.*[.]plan\.md$|BATTLE_PLAN[^/]*\.md$|HANDOFF[^/]*\.md$)"
           )
-          synth_file_re = re.compile(
+          terminal_synth_file_re = re.compile(
               r"^[a-z0-9_-]+\.(?:txt|rs|pdf|md|json|toml|yml|yaml|log|zip|7z)$"
           )
-          canary_user_re = re.compile(r"^canary-user-[a-z0-9._-]+$")
-          valid_user_tok_re = re.compile(r"^[A-Za-z0-9._-]+$")
+          template_placeholder_re = re.compile(r"^\{[A-Za-z0-9_:.?#-]*\}$")
           valid_rel_path_re = re.compile(r"^[A-Za-z0-9._/-]+$")
 
           builtin_allowed_users = {
-              "..", ".local",
-              "admin", "administrator", "alice", "bob", "carol", "dave", "eve",
-              "ana", "ann", "someone", "builder", "tester", "dev", "me", "other",
+              "..", ".local", "…",
+              "admin", "administrator", "someone", "builder", "tester", "dev", "me", "other",
               "runner", "runneradmin", "user", "example", "placeholder", "nobody",
               "shared", "public", "default",
           }
@@ -135,11 +155,11 @@ jobs:
           extra_users_raw = [
               tok.strip() for tok in os.environ.get("EXTRA_ALLOWED_USERS", "").split(",") if tok.strip()
           ]
-          if len(extra_users_raw) > 32:
-              sys.exit("::error::extra-allowed-users exceeds maximum of 32 tokens")
+          if len(extra_users_raw) > 48:
+              sys.exit("::error::extra-allowed-users exceeds maximum of 48 tokens")
           extra_allowed_users = set()
           for tok in extra_users_raw:
-              if not valid_user_tok_re.fullmatch(tok):
+              if any(c.isspace() or c in '/\\\'"`<>|,' or ord(c) < 32 for c in tok):
                   sys.exit(f"::error::invalid extra-allowed-users token: {tok!r}")
               extra_allowed_users.add(tok.lower())
 
@@ -156,57 +176,120 @@ jobs:
                   sys.exit(f"::error::invalid privkey-fixture-paths entry: {rel!r}")
               privkey_fixture_paths.add(rel)
 
-          def is_allowed_user(token: str) -> bool:
+          def is_allowed_user(token: str, has_trailing_sep: bool) -> bool:
+              if template_placeholder_re.fullmatch(token):
+                  return True
               low = token.lower()
-              if len(low) == 1 and low.isalpha():
+              if len(low) == 1 and low.isascii() and low.isalpha():
                   return True
               if low in allowed_users:
                   return True
-              if canary_user_re.fullmatch(low):
+              if not has_trailing_sep and low.endswith(".") and low != "..":
+                  stripped = low.rstrip(".")
+                  if stripped and stripped in allowed_users:
+                      return True
+              if not has_trailing_sep and low.isascii() and terminal_synth_file_re.fullmatch(low):
                   return True
-              if synth_file_re.fullmatch(low):
-                  return True
+              return False
+
+          def has_disallowed_home(line: str, prefix_re: re.Pattern) -> bool:
+              for m in prefix_re.finditer(line):
+                  tail = line[m.end():]
+                  seg_m = path_seg_re.match(tail)
+                  if not seg_m:
+                      continue
+                  token = seg_m.group(1)
+                  after = tail[seg_m.end():seg_m.end() + 1]
+                  has_trailing_sep = after in ("/", "\\")
+                  if not is_allowed_user(token, has_trailing_sep):
+                      return True
               return False
 
           check_plans = os.environ.get("CHECK_PLANS", "false").lower() == "true"
 
-          def scan_line(label: str, line: str, rel_path: str) -> None:
-              if rel_path not in privkey_fixture_paths and priv_key_re.search(line):
-                  errors.append(f"{label}: private key material detected")
-              if any(not is_allowed_user(m.group(1)) for m in linux_home_re.finditer(line)):
-                  errors.append(f"{label}: personal Linux home path detected")
-              if any(not is_allowed_user(m.group(1)) for m in macos_home_re.finditer(line)):
-                  errors.append(f"{label}: personal macOS user path detected")
-              if any(not is_allowed_user(m.group(1)) for m in win_home_re.finditer(line)):
-                  errors.append(f"{label}: personal Windows user path detected")
-              if homelab_mnt_re.search(line):
-                  errors.append(f"{label}: local homelab mount path detected")
+          def scan_blob_text(label_prefix: str, text: str, rel_path: str) -> int:
+              lines = text.splitlines()
+              is_privkey_fixture = rel_path in privkey_fixture_paths
+              for idx, line in enumerate(lines):
+                  lineno = idx + 1
+                  label = f"{label_prefix}:{lineno}"
+                  if priv_key_begin_re.search(line):
+                      if not is_privkey_fixture:
+                          errors.append(f"{label}: private key material detected")
+                      else:
+                          # Even inside allowlisted secret-scanner fixtures, reject real multi-line PEM bodies.
+                          window = lines[idx + 1 : idx + 12]
+                          if any(pem_body_re.match(w) or priv_key_end_re.search(w) for w in window):
+                              errors.append(f"{label}: multi-line private key body detected inside fixture path")
+                  if has_disallowed_home(line, linux_prefix_re):
+                      errors.append(f"{label}: personal Linux home path detected")
+                  if has_disallowed_home(line, macos_prefix_re):
+                      errors.append(f"{label}: personal macOS user path detected")
+                  if has_disallowed_home(line, win_prefix_re):
+                      errors.append(f"{label}: personal Windows user path detected")
+                  if homelab_mnt_re.search(line):
+                      errors.append(f"{label}: local homelab mount path detected")
+              return len(lines)
 
-          # 3. Scan added lines across every commit in the pushed/PR range (catches add-then-remove leaks)
-          diff_proc = subprocess.Popen(
-              ["git", "log", "-p", "--no-color", "--unified=0", "--format=COMMIT %H", *rev_spec],
-              stdout=subprocess.PIPE,
-              text=True,
-              errors="ignore",
-          )
-          cur_commit = ""
-          cur_file = ""
-          checked_added_lines = 0
-          assert diff_proc.stdout is not None
-          for raw_line in diff_proc.stdout:
-              line = raw_line.rstrip("\r\n")
-              if line.startswith("COMMIT "):
-                  cur_commit = line[7:19]
-                  cur_file = ""
-              elif line.startswith("+++ b/"):
-                  cur_file = line[6:]
-                  if check_plans and plan_path_re.search(cur_file):
-                      errors.append(f"commit {cur_commit} ({cur_file}): internal plan/handoff document disallowed when check-plans=true")
-              elif line.startswith("+") and not line.startswith("+++"):
-                  checked_added_lines += 1
-                  scan_line(f"commit {cur_commit} ({cur_file})", line[1:], cur_file)
-          if diff_proc.wait() != 0:
-              sys.exit(f"git log -p failed with code {diff_proc.returncode}")
+          # 3. Scan every added/modified blob across commits in range via NUL-delimited Git plumbing
+          # (immune to `++` lines, quoted filenames, pure renames, and merge commits).
+          commit_blobs = {}  # (oid, path) -> first commit sha
+          for sha in commits:
+              raw = subprocess.check_output(
+                  ["git", "diff-tree", "--root", "-m", "-r", "--no-renames", "--raw", "-z", sha]
+              )
+              parts = raw.split(b"\0")
+              i = 0
+              # First token (and merge-parent headers) do not start with ':'
+              while i < len(parts):
+                  tok = parts[i]
+                  if not tok:
+                      i += 1
+                      continue
+                  if not tok.startswith(b":"):
+                      i += 1
+                      continue
+                  if i + 1 >= len(parts):
+                      break
+                  meta_fields = tok[1:].decode("ascii", errors="replace").split()
+                  path = parts[i + 1].decode("utf-8", errors="replace")
+                  i += 2
+                  if len(meta_fields) < 5:
+                      continue
+                  dst_mode = meta_fields[1]
+                  dst_oid = meta_fields[3]
+                  if dst_oid == "0" * 40 or dst_mode == "160000":
+                      continue
+                  if check_plans and plan_path_re.search(path):
+                      errors.append(f"commit {sha[:12]} ({path}): internal plan/handoff document disallowed when check-plans=true")
+                  commit_blobs.setdefault((dst_oid, path), sha[:12])
+
+          checked_commit_blobs = 0
+          if commit_blobs:
+              cat_proc = subprocess.Popen(
+                  ["git", "cat-file", "--batch"],
+                  stdin=subprocess.PIPE,
+                  stdout=subprocess.PIPE,
+              )
+              assert cat_proc.stdin is not None and cat_proc.stdout is not None
+              items = list(commit_blobs.items())
+              payload = "".join(f"{oid}\n" for (oid, _), _ in items).encode("ascii")
+              cat_proc.stdin.write(payload)
+              cat_proc.stdin.close()
+              for (oid, path), csha in items:
+                  header = cat_proc.stdout.readline().decode("utf-8", errors="replace").strip()
+                  hparts = header.split()
+                  if len(hparts) < 3 or hparts[1] != "blob":
+                      continue
+                  size = int(hparts[2])
+                  blob = cat_proc.stdout.read(size)
+                  cat_proc.stdout.read(1)  # trailing LF
+                  if b"\0" in blob[:8192]:
+                      continue
+                  checked_commit_blobs += 1
+                  scan_blob_text(f"commit {csha} ({path})", blob.decode("utf-8", errors="ignore"), path)
+              if cat_proc.wait() != 0:
+                  sys.exit(f"git cat-file --batch failed with code {cat_proc.returncode}")
 
           # 4. Scan final tracked tree
           tracked = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
@@ -227,13 +310,11 @@ jobs:
                   continue
               if b"\0" in blob[:8192]:
                   continue
-              text = blob.decode("utf-8", errors="ignore")
-              for lineno, line in enumerate(text.splitlines(), 1):
-                  scan_line(f"{path}:{lineno}", line, path)
+              scan_blob_text(path, blob.decode("utf-8", errors="ignore"), path)
 
           print(
-              f"hygiene-gate: checked {checked_commits} commits "
-              f"({checked_added_lines} added lines) and {checked_files} tracked files"
+              f"hygiene-gate: checked {len(commits)} commits "
+              f"({checked_commit_blobs} unique changed blobs) and {checked_files} tracked files"
           )
           if errors:
               seen = set()

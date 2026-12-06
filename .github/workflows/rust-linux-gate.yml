@@ -14,6 +14,11 @@ on:
         required: false
         type: boolean
         default: false
+      install-shells:
+        description: "Install zsh and fish on ubuntu-latest for terminal integration tests"
+        required: false
+        type: boolean
+        default: false
       use-xtask-gate:
         description: "Run `cargo xtask gate` instead of standard Cargo steps"
         required: false
@@ -54,7 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Compute tool list
+      - name: Compute tool list and configure Linux test environment
         id: tools
         env:
           NEXTEST_VER: ${{ inputs.nextest-version }}
@@ -63,6 +68,12 @@ jobs:
           RUN_AUDIT: ${{ inputs.run-audit }}
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/xdg"
+          chmod 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          if [ -f .config/nextest.toml ] && grep -Eq '^[[:space:]]*\[profile\.ci(\]|\.)' .config/nextest.toml; then
+            echo "NEXTEST_PROFILE=ci" >> "$GITHUB_ENV"
+          fi
           tools=("cargo-nextest@${NEXTEST_VER}")
           if [ "$WITH_COV" = "true" ]; then tools+=("cargo-llvm-cov@0.9.1"); fi
           if [ "$USE_XTASK" = "true" ] || [ -f deny.toml ]; then tools+=("cargo-deny@0.20.2"); fi
@@ -70,6 +81,13 @@ jobs:
           if [ "$USE_XTASK" = "true" ] || [ -f typos.toml ]; then tools+=("typos@1.51.1"); fi
           if [ "$USE_XTASK" = "true" ] || [ -f taplo.toml ]; then tools+=("taplo@0.10.0"); fi
           IFS=,; echo "list=${tools[*]}" >> "$GITHUB_OUTPUT"
+
+      - name: Install optional Linux test shells
+        if: inputs.install-shells
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zsh fish
 
       - uses: myelum/ci/actions/setup-rust@5a51ad37b7cd1031295e68a82d0de6ff6a5131d4
         with:
@@ -90,17 +108,17 @@ jobs:
         run: |
           set -euo pipefail
           cargo fmt --all --check
-          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets -- -D warnings
           if [ -f taplo.toml ]; then taplo check; fi
           if [ -f typos.toml ]; then typos; fi
-          if [ -f deny.toml ]; then cargo deny check; fi
+          if [ -f deny.toml ]; then cargo deny --locked check; fi
           if [ "$RUN_AUDIT" = "true" ]; then cargo audit; fi
-          if [ -f .config/nextest.toml ]; then
-            cargo nextest run --workspace --profile ci
+          if [ "${NEXTEST_PROFILE:-}" = "ci" ]; then
+            cargo nextest run --locked --workspace --profile ci
           else
-            cargo nextest run --workspace --no-fail-fast
+            cargo nextest run --locked --workspace --no-fail-fast
           fi
-          cargo test --workspace --doc
+          cargo test --locked --workspace --doc
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
