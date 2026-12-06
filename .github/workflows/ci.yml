@@ -1,0 +1,84 @@
+# Self-check CI for myelum/ci: actionlint, supply-chain pin audit, and hygiene-gate dogfooding.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pinned actionlint
+        run: |
+          set -euo pipefail
+          ver="1.7.12"
+          sha="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          dir="$RUNNER_TEMP/actionlint"
+          mkdir -p "$dir"
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ver}/actionlint_${ver}_linux_amd64.tar.gz" -o "$dir/actionlint.tar.gz"
+          echo "${sha}  ${dir}/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/actionlint.tar.gz" -C "$dir" actionlint
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Run actionlint
+        run: actionlint -color
+
+      - name: Verify 40-SHA pinning and forbidden patterns
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          errors = []
+          uses_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
+          sha_ref_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$")
+          forbidden = [
+              re.compile(r"Invoke" + r"-Expression"),
+              re.compile(r"trykA123" + r"/ci"),
+              re.compile(r"lazy" + r"sheet", re.I),
+          ]
+
+          paths = sorted(
+              list(pathlib.Path(".github").rglob("*.yml"))
+              + list(pathlib.Path("actions").rglob("*.yml"))
+              + [pathlib.Path("README.md"), pathlib.Path("LICENSE-MIT")]
+          )
+          for path in paths:
+              if not path.is_file():
+                  continue
+              for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                  for pat in forbidden:
+                      if pat.search(line):
+                          errors.append(f"{path}:{lineno}: forbidden pattern matched")
+                  if path.suffix == ".yml":
+                      m = uses_re.match(line)
+                      if m:
+                          ref = m.group(1)
+                          if not ref.startswith("./") and not sha_ref_re.match(ref):
+                              errors.append(f"{path}:{lineno}: unpinned uses reference: {ref}")
+
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}")
+              sys.exit(1)
+          print(f"Verified {len(paths)} files: all external uses: are 40-char SHA pinned and zero forbidden patterns found.")
+          PY
+
+  hygiene:
+    uses: ./.github/workflows/hygiene-gate.yml
+    with:
+      check-plans: true

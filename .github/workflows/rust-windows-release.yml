@@ -1,4 +1,4 @@
-# Reusable Windows release pipeline: tag/main guard, optional gate, auditable build, attestation, publish and retention.
+# Reusable Windows release pipeline (myelum/ci): tag/main guard, optional gate, auditable build, attestation, publish and retention.
 name: rust-windows-release
 
 on:
@@ -10,15 +10,15 @@ on:
         type: string
         default: ""
       package:
-        description: "Cargo package name of the app binary (e.g. lazysheet-app, sidewise-app)"
+        description: "Cargo package name of the app binary (e.g. navo-app, vane-app)"
         required: true
         type: string
       binary-name:
-        description: "Built executable filename in target/release/ (e.g. lazysheet-app.exe)"
+        description: "Built executable filename in target/release/ (e.g. navo-app.exe, vane.exe)"
         required: true
         type: string
       asset-prefix:
-        description: "Prefix for staged portable executable and PDB zip (e.g. lazysheet)"
+        description: "Prefix for staged portable executable and PDB zip (e.g. navo, vane)"
         required: true
         type: string
       release-title-prefix:
@@ -140,42 +140,17 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Resolve Rust toolchain version
-        id: tc
-        shell: bash
-        env:
-          INPUT_TC: ${{ inputs.toolchain }}
-        run: |
-          set -euo pipefail
-          tc="$INPUT_TC"
-          if [ -z "$tc" ] && [ -f rust-toolchain.toml ]; then
-            tc=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -1)
-          fi
-          echo "version=${tc:-1.99.0}" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+
+      - uses: myelum/ci/actions/setup-rust@b46b36677a6b82552d689d9968d602b24a839fb0
         with:
-          toolchain: ${{ steps.tc.outputs.version }}
+          toolchain: ${{ inputs.toolchain }}
           components: clippy
-      - name: Enable bundled rust-lld as lld-link
-        if: inputs.use-lld
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $sysroot = (rustc --print sysroot).Trim()
-          $rustLld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
-          $dir = Join-Path $env:RUNNER_TEMP 'rust-lld-bin'
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Copy-Item -LiteralPath $rustLld -Destination (Join-Path $dir 'lld-link.exe') -Force
-          Add-Content -LiteralPath $env:GITHUB_PATH -Value $dir
-          Add-Content -LiteralPath $env:GITHUB_ENV -Value 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link'
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: win-test
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
-        with:
-          tool: cargo-nextest@0.9.148,cargo-deny@0.20.2
+          use-lld: ${{ inputs.use-lld }}
+          cache-key: win-test
+          tools: cargo-nextest@0.9.148,cargo-deny@0.20.2
+
       - run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Run cargo-deny when deny.toml exists
         shell: pwsh
         run: |
@@ -183,6 +158,7 @@ jobs:
             cargo deny check
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
       - name: Run tests
         shell: pwsh
         run: |
@@ -211,38 +187,27 @@ jobs:
       ASSET_PREFIX: ${{ inputs.asset-prefix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Resolve Rust toolchain version
-        id: tc
-        shell: bash
-        env:
-          INPUT_TC: ${{ inputs.toolchain }}
-        run: |
-          set -euo pipefail
-          tc="$INPUT_TC"
-          if [ -z "$tc" ] && [ -f rust-toolchain.toml ]; then
-            tc=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -1)
-          fi
-          echo "version=${tc:-1.99.0}" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+
+      - uses: myelum/ci/actions/setup-rust@b46b36677a6b82552d689d9968d602b24a839fb0
         with:
-          toolchain: ${{ steps.tc.outputs.version }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: win-release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
-        with:
-          tool: cargo-auditable@0.7.7,cargo-audit@0.22.2
+          toolchain: ${{ inputs.toolchain }}
+          cache-key: win-release
+          tools: cargo-auditable@0.7.7,cargo-audit@0.22.2
+
       - name: Build auditable release binary
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:PKG -notmatch '^[A-Za-z0-9_-]+$') { throw "invalid package name: $env:PKG" }
           cargo auditable build --locked --release -p $env:PKG
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Audit the shipped executable
         shell: pwsh
         run: |
           cargo audit bin "target/release/$env:BIN_NAME"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Stage portable binary, symbols and checksums
         id: stage
         shell: pwsh
@@ -267,10 +232,13 @@ jobs:
           }
           [IO.File]::WriteAllText((Join-Path (Get-Location) 'out/SHA256SUMS.txt'), (($lines -join "`n") + "`n"))
           $paths = $assets | ForEach-Object { "out/$_" }
-          "paths<<EOF`n$($paths -join "`n")`nEOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $delim = 'EOF_' + [guid]::NewGuid().ToString('N')
+          "paths<<$delim`n$($paths -join "`n")`n$delim" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ steps.stage.outputs.paths }}
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows-x64-${{ github.sha }}
@@ -299,13 +267,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: inputs.notes-dir != ''
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-windows-x64-${{ github.sha }}
           path: out
+
       - name: Verify checksums
         working-directory: out
         run: sha256sum -c SHA256SUMS.txt
+
       - name: Create release
         run: |
           set -euo pipefail
@@ -324,6 +295,7 @@ jobs:
             args+=(--notes "Build ${GITHUB_SHA::8}. Notes follow.")
           fi
           gh "${args[@]}"
+
       - name: Keep newest releases
         if: inputs.keep-releases > 0
         run: |

@@ -1,0 +1,341 @@
+# Reusable Rust CLI release pipeline (myelum/ci): tag/main guard, matrix builds, checksums, attestation, GitHub Release publish.
+name: rust-cli-release
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag vX.Y.Z[-pre] (empty uses git tag on tag pushes, else reads version from Cargo.toml)"
+        required: false
+        type: string
+        default: ""
+      package:
+        description: "Optional Cargo workspace package name (empty builds the root package)"
+        required: false
+        type: string
+        default: ""
+      binary-name:
+        description: "Built CLI binary stem without .exe (e.g. engram, engram-lens, decide, myelum-ingest)"
+        required: true
+        type: string
+      asset-prefix:
+        description: "Archive filename prefix (empty defaults to binary-name)"
+        required: false
+        type: string
+        default: ""
+      targets:
+        description: "JSON array of Rust target triples (supported: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, x86_64-pc-windows-msvc)"
+        required: false
+        type: string
+        default: '["x86_64-unknown-linux-gnu"]'
+      toolchain:
+        description: "Rust toolchain version (empty reads rust-toolchain.toml or defaults to 1.99.0)"
+        required: false
+        type: string
+        default: ""
+      auditable:
+        description: "Build with cargo auditable and run cargo audit bin on Linux/Windows artifacts"
+        required: false
+        type: boolean
+        default: true
+      dry-run:
+        description: "Build, checksum and attest without publishing a GitHub release"
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark the GitHub release as a pre-release"
+        required: false
+        type: boolean
+        default: false
+      release-title-prefix:
+        description: "Title prefix for GitHub release (empty uses the tag alone)"
+        required: false
+        type: string
+        default: ""
+      notes-dir:
+        description: "Optional folder containing <version>.md release notes (e.g. release-notes)"
+        required: false
+        type: string
+        default: ""
+      environment:
+        description: "GitHub Actions deployment environment protecting publish"
+        required: false
+        type: string
+        default: "release"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      asset_prefix: ${{ steps.resolve.outputs.asset_prefix }}
+      matrix: ${{ steps.resolve.outputs.matrix }}
+    steps:
+      - name: Guard main branch or version tag ref
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" = "refs/heads/main" ]; then
+            exit 0
+          fi
+          if [[ "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            exit 0
+          fi
+          echo "releases run from main or vX.Y.Z tags only (ref: $REF)" >&2
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve tag, validate inputs, and plan target matrix
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PKG: ${{ inputs.package }}
+          INPUT_BIN: ${{ inputs.binary-name }}
+          INPUT_PREFIX: ${{ inputs.asset-prefix }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          NOTES_DIR: ${{ inputs.notes-dir }}
+        run: |
+          set -euo pipefail
+          [[ "$INPUT_BIN" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid binary-name: $INPUT_BIN" >&2; exit 1; }
+          if [ -n "$INPUT_PKG" ]; then
+            [[ "$INPUT_PKG" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "invalid package: $INPUT_PKG" >&2; exit 1; }
+          fi
+          prefix="${INPUT_PREFIX:-$INPUT_BIN}"
+          [[ "$prefix" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid asset-prefix: $prefix" >&2; exit 1; }
+
+          cargo_ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+          [ -n "$cargo_ver" ] || { echo "could not read version from Cargo.toml" >&2; exit 1; }
+
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          elif [[ "$REF" == refs/tags/* ]]; then
+            tag="$REF_NAME"
+          else
+            tag="v$cargo_ver"
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "bad tag: $tag" >&2; exit 1; }
+          ver="${tag#v}"
+          [ "$ver" = "$cargo_ver" ] || { echo "tag $tag does not match Cargo.toml version $cargo_ver" >&2; exit 1; }
+
+          if [ -n "$NOTES_DIR" ] && [ ! -f "$NOTES_DIR/$ver.md" ]; then
+            echo "missing $NOTES_DIR/$ver.md" >&2; exit 1
+          fi
+          if [ "$DRY_RUN" != "true" ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $tag exists" >&2; exit 1
+          fi
+
+          matrix=$(python3 - <<'PY'
+          import json, os, sys
+          supported = {
+              "x86_64-unknown-linux-gnu": {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-latest", "archive_ext": "tar.gz"},
+              "aarch64-unknown-linux-gnu": {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-24.04-arm", "archive_ext": "tar.gz"},
+              "x86_64-pc-windows-msvc": {"target": "x86_64-pc-windows-msvc", "os": "windows-latest", "archive_ext": "zip"},
+          }
+          raw = json.loads(os.environ["INPUT_TARGETS"])
+          if not isinstance(raw, list) or not raw:
+              sys.exit("targets must be a non-empty JSON array")
+          seen = set()
+          entries = []
+          for t in raw:
+              if not isinstance(t, str) or t not in supported:
+                  sys.exit(f"unsupported target: {t}")
+              if t not in seen:
+                  seen.add(t)
+                  entries.append(supported[t])
+          print(json.dumps(entries, separators=(",", ":")))
+          PY
+          )
+
+          {
+            echo "tag=$tag"
+            echo "version=$ver"
+            echo "asset_prefix=$prefix"
+            echo "matrix=$matrix"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.check-tag.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.check-tag.outputs.version }}
+      ASSET_PREFIX: ${{ needs.check-tag.outputs.asset_prefix }}
+      PKG: ${{ inputs.package }}
+      BIN_NAME: ${{ inputs.binary-name }}
+      TARGET: ${{ matrix.target }}
+      ARCHIVE_EXT: ${{ matrix.archive_ext }}
+      AUDITABLE: ${{ inputs.auditable }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: myelum/ci/actions/setup-rust@b46b36677a6b82552d689d9968d602b24a839fb0
+        with:
+          toolchain: ${{ inputs.toolchain }}
+          targets: ${{ matrix.target }}
+          cache-key: cli-release-${{ matrix.target }}
+          tools: ${{ inputs.auditable && 'cargo-auditable@0.7.7,cargo-audit@0.22.2' || '' }}
+
+      - name: Build CLI binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(build --locked --release --target "$TARGET")
+          if [ -n "$PKG" ]; then args+=(-p "$PKG"); fi
+          if [ "$AUDITABLE" = "true" ]; then
+            cargo auditable "${args[@]}"
+            cargo audit bin "target/$TARGET/release/$BIN_NAME"
+          else
+            cargo "${args[@]}"
+          fi
+
+      - name: Build CLI binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $args = [Collections.Generic.List[string]]::new()
+          $args.AddRange([string[]]@('build', '--locked', '--release', '--target', $env:TARGET))
+          if (-not [string]::IsNullOrWhiteSpace($env:PKG)) {
+            $args.Add('-p')
+            $args.Add($env:PKG)
+          }
+          if ($env:AUDITABLE -eq 'true') {
+            & cargo auditable @args
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & cargo audit bin "target/$env:TARGET/release/$env:BIN_NAME.exe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            & cargo @args
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Package archive and checksum (Unix)
+        id: stage_unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out stage
+          cp "target/$TARGET/release/$BIN_NAME" "stage/$BIN_NAME"
+          chmod +x "stage/$BIN_NAME"
+          archive="${ASSET_PREFIX}-${VERSION}-${TARGET}.${ARCHIVE_EXT}"
+          tar -czf "out/$archive" -C stage "$BIN_NAME"
+          (cd out && sha256sum "$archive" > "${archive}.sha256")
+          echo "archive=out/$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Package archive and checksum (Windows)
+        id: stage_win
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path out, stage | Out-Null
+          $exe = "$env:BIN_NAME.exe"
+          Copy-Item -LiteralPath "target/$env:TARGET/release/$exe" -Destination "stage/$exe"
+          $archive = "$env:ASSET_PREFIX-$env:VERSION-$env:TARGET.$env:ARCHIVE_EXT"
+          Compress-Archive -LiteralPath "stage/$exe" -DestinationPath "out/$archive"
+          $hash = (Get-FileHash -LiteralPath "out/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path (Get-Location) "out/$archive.sha256"), "$hash  $archive`n")
+          "archive=out/$archive" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.os == 'Windows' && steps.stage_win.outputs.archive || steps.stage_unix.outputs.archive }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-release-${{ matrix.target }}-${{ github.sha }}
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: [check-tag, build]
+    environment: ${{ inputs.environment }}
+    if: ${{ !inputs.dry-run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.check-tag.outputs.tag }}
+      VERSION: ${{ needs.check-tag.outputs.version }}
+      TITLE_PREFIX: ${{ inputs.release-title-prefix }}
+      PRERELEASE: ${{ inputs.prerelease }}
+      NOTES_DIR: ${{ inputs.notes-dir }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.notes-dir != ''
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cli-release-*-${{ github.sha }}
+          merge-multiple: true
+          path: out
+
+      - name: Verify checksums and assemble SHA256SUMS.txt
+        working-directory: out
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          sum_files=(*.sha256)
+          [ "${#sum_files[@]}" -gt 0 ] || { echo "no .sha256 files downloaded" >&2; exit 1; }
+          LC_ALL=C cat "${sum_files[@]}" | sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          rm -f "${sum_files[@]}"
+
+      - name: Create GitHub Release
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(out/*.tar.gz out/*.zip out/SHA256SUMS.txt)
+          [ "${#files[@]}" -gt 1 ] || { echo "no release archives found" >&2; exit 1; }
+          title="${TITLE_PREFIX:+${TITLE_PREFIX} ${VERSION}}"
+          title="${title:-$TAG}"
+          args=(release create "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$title")
+          if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
+          if [ -n "$NOTES_DIR" ]; then
+            args+=(--notes-file "$NOTES_DIR/$VERSION.md")
+          else
+            args+=(--generate-notes)
+          fi
+          gh "${args[@]}"
+
+  would-publish:
+    needs: [check-tag, build]
+    if: ${{ inputs.dry-run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.check-tag.outputs.tag }}
+    steps:
+      - run: echo "would publish $TAG"

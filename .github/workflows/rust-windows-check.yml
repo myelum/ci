@@ -1,4 +1,4 @@
-# Reusable Windows check pipeline: parallel clippy + build-once nextest archive + N test shards, with targeted package mode.
+# Reusable Windows check pipeline (myelum/ci): parallel clippy + build-once nextest archive + N test shards, with targeted package mode.
 name: rust-windows-check
 
 on:
@@ -34,11 +34,16 @@ on:
         required: false
         type: string
         default: ""
-      pre-archive-cmd:
-        description: "Optional PowerShell command run in the build job before archiving (e.g. fetching pdfium.dll)"
+      pre-archive-script:
+        description: "Optional allowlisted relative PowerShell script under .github/scripts/ run in the build job before archiving (e.g. .github/scripts/fetch-pdfium.ps1)"
         required: false
         type: string
         default: ""
+      pre-archive-args:
+        description: "Optional JSON array of safe argument tokens passed to pre-archive-script (e.g. '[\"-Destination\",\"target/debug\"]')"
+        required: false
+        type: string
+        default: "[]"
       build-host-tests-expr:
         description: "Optional nextest filter expression for tests that must run on the build runner (e.g. rustc/rlib tests)"
         required: false
@@ -88,28 +93,11 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Resolve Rust toolchain version
-        id: tc
-        shell: bash
-        env:
-          INPUT_TC: ${{ inputs.toolchain }}
-        run: |
-          set -euo pipefail
-          tc="$INPUT_TC"
-          if [ -z "$tc" ] && [ -f rust-toolchain.toml ]; then
-            tc=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -1)
-          fi
-          echo "version=${tc:-1.99.0}" >> "$GITHUB_OUTPUT"
-
-      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+      - uses: myelum/ci/actions/setup-rust@b46b36677a6b82552d689d9968d602b24a839fb0
         with:
-          toolchain: ${{ steps.tc.outputs.version }}
+          toolchain: ${{ inputs.toolchain }}
           components: clippy
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: win-clippy
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-key: win-clippy
 
       - name: Run clippy
         shell: pwsh
@@ -142,7 +130,8 @@ jobs:
       INPUT_PACKAGES: ${{ inputs.packages || '' }}
       INPUT_SHARDS: ${{ inputs.shards || 4 }}
       EXTRA_ENV_JSON: ${{ inputs.extra-env-json }}
-      PRE_ARCHIVE_CMD: ${{ inputs.pre-archive-cmd }}
+      PRE_ARCHIVE_SCRIPT: ${{ inputs.pre-archive-script }}
+      PRE_ARCHIVE_ARGS: ${{ inputs.pre-archive-args }}
       BUILD_HOST_EXPR: ${{ inputs.build-host-tests-expr }}
     steps:
       - name: Plan shard count and validate main invariant
@@ -179,61 +168,102 @@ jobs:
           DEV_DEBUG: ${{ inputs.dev-debug }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $blockedExact = @(
+            'PATH', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER',
+            'CARGO_HOME', 'RUSTUP_HOME', 'HOME', 'USERPROFILE',
+            'RUNNER_TEMP', 'RUNNER_TOOL_CACHE', 'NODE_OPTIONS',
+            'BASH_ENV', 'ENV', 'PSMODULEPATH', 'COMSPEC', 'PATHEXT'
+          )
+          function Write-SafeGitHubEnv([string]$Key, [string]$Val) {
+            if ($Key -cnotmatch '^[A-Z_][A-Z0-9_]*$') {
+              throw "Invalid environment variable name: $Key"
+            }
+            if ($blockedExact -contains $Key -or $Key -cmatch '^(LD_|DYLD_|GITHUB_|ACTIONS_|RUNNER_)') {
+              throw "Refusing to export restricted environment variable: $Key"
+            }
+            if ($Val -match '[\r\n\0]') {
+              throw "Refusing multiline or NUL value for environment variable: $Key"
+            }
+            $delim = 'EOF_' + [guid]::NewGuid().ToString('N')
+            "$Key<<$delim`n$Val`n$delim" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
           if (-not [string]::IsNullOrWhiteSpace($env:DEV_DEBUG)) {
-            "CARGO_PROFILE_DEV_DEBUG=$env:DEV_DEBUG" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            "CARGO_PROFILE_TEST_DEBUG=$env:DEV_DEBUG" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            if ($env:DEV_DEBUG -notmatch '^[A-Za-z0-9_-]+$') {
+              throw "Invalid dev-debug value: $env:DEV_DEBUG"
+            }
+            Write-SafeGitHubEnv 'CARGO_PROFILE_DEV_DEBUG' $env:DEV_DEBUG
+            Write-SafeGitHubEnv 'CARGO_PROFILE_TEST_DEBUG' $env:DEV_DEBUG
           }
-          $map = $env:EXTRA_ENV_JSON | ConvertFrom-Json
-          foreach ($prop in $map.PSObject.Properties) {
-            "$($prop.Name)=$($prop.Value)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if (-not [string]::IsNullOrWhiteSpace($env:EXTRA_ENV_JSON)) {
+            $map = $env:EXTRA_ENV_JSON | ConvertFrom-Json -NoEnumerate
+            if ($null -ne $map) {
+              if ($map -is [System.Array] -or $map -is [string] -or $map -is [ValueType]) {
+                throw 'extra-env-json must be a JSON object'
+              }
+              foreach ($prop in $map.PSObject.Properties) {
+                Write-SafeGitHubEnv ([string]$prop.Name) ([string]$prop.Value)
+              }
+            }
           }
 
-      - name: Resolve Rust toolchain version
-        id: tc
-        shell: bash
-        env:
-          INPUT_TC: ${{ inputs.toolchain }}
-        run: |
-          set -euo pipefail
-          tc="$INPUT_TC"
-          if [ -z "$tc" ] && [ -f rust-toolchain.toml ]; then
-            tc=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -1)
-          fi
-          echo "version=${tc:-1.99.0}" >> "$GITHUB_OUTPUT"
-
-      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+      - uses: myelum/ci/actions/setup-rust@b46b36677a6b82552d689d9968d602b24a839fb0
         with:
-          toolchain: ${{ steps.tc.outputs.version }}
+          toolchain: ${{ inputs.toolchain }}
+          use-lld: ${{ inputs.use-lld }}
+          cache-key: win-test
+          tools: cargo-nextest@${{ inputs.nextest-version }}
 
-      - name: Enable bundled rust-lld as lld-link
-        if: inputs.use-lld
+      - name: Run allowlisted pre-archive script
+        if: inputs.pre-archive-script != ''
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $sysroot = (rustc --print sysroot).Trim()
-          $rustLld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
-          $dir = Join-Path $env:RUNNER_TEMP 'rust-lld-bin'
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Copy-Item -LiteralPath $rustLld -Destination (Join-Path $dir 'lld-link.exe') -Force
-          Add-Content -LiteralPath $env:GITHUB_PATH -Value $dir
-          Add-Content -LiteralPath $env:GITHUB_ENV -Value 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link'
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: win-test
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
-        with:
-          tool: cargo-nextest@${{ inputs.nextest-version }}
-
-      - name: Run pre-archive command
-        if: inputs.pre-archive-cmd != ''
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
+          $scriptPath = $env:PRE_ARCHIVE_SCRIPT.Trim()
+          if ($scriptPath -notmatch '^\.github/scripts/[A-Za-z0-9._-]+\.ps1$' -or $scriptPath.Contains('..')) {
+            throw "pre-archive-script must match ^\.github/scripts/[A-Za-z0-9._-]+\.ps1$, got: $scriptPath"
+          }
+          if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+            throw "pre-archive-script not found: $scriptPath"
+          }
+          $scriptsRoot = (Resolve-Path -LiteralPath '.github/scripts').Path
+          $resolvedScript = (Resolve-Path -LiteralPath $scriptPath).Path
+          if (-not $resolvedScript.StartsWith($scriptsRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "pre-archive-script escaped .github/scripts: $scriptPath"
+          }
+          $named = @{}
+          $positional = [Collections.Generic.List[string]]::new()
+          $rawArgs = $env:PRE_ARCHIVE_ARGS | ConvertFrom-Json -NoEnumerate
+          if ($null -ne $rawArgs) {
+            if ($rawArgs -isnot [System.Array]) {
+              throw 'pre-archive-args must be a JSON array of strings'
+            }
+            for ($i = 0; $i -lt $rawArgs.Count; $i++) {
+              $tok = $rawArgs[$i]
+              if ($tok -isnot [string] -or [string]::IsNullOrEmpty($tok)) {
+                throw "pre-archive-args[$i] must be a non-empty string"
+              }
+              if ($tok -match '[\r\n\0]' -or $tok.Contains('..') -or $tok -notmatch '^[A-Za-z0-9_./:-]+$') {
+                throw "Unsafe pre-archive-args token at index ${i}: $tok"
+              }
+              if ($tok -match '^-([A-Za-z][A-Za-z0-9_-]*)$') {
+                $paramName = $Matches[1]
+                if (($i + 1) -lt $rawArgs.Count -and ($rawArgs[$i + 1] -is [string]) -and -not $rawArgs[$i + 1].StartsWith('-')) {
+                  $val = $rawArgs[$i + 1]
+                  if ($val -match '[\r\n\0]' -or $val.Contains('..') -or $val -notmatch '^[A-Za-z0-9_./:-]+$') {
+                    throw "Unsafe pre-archive-args value for -$paramName: $val"
+                  }
+                  $named[$paramName] = $val
+                  $i++
+                } else {
+                  $named[$paramName] = $true
+                }
+              } else {
+                $positional.Add($tok)
+              }
+            }
+          }
           $global:LASTEXITCODE = 0
-          Invoke-Expression $env:PRE_ARCHIVE_CMD
+          & $resolvedScript @named @positional
           if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build test archive (sharded full-workspace mode)
@@ -307,16 +337,45 @@ jobs:
           DEV_DEBUG: ${{ inputs.dev-debug }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if (-not [string]::IsNullOrWhiteSpace($env:DEV_DEBUG)) {
-            "CARGO_PROFILE_DEV_DEBUG=$env:DEV_DEBUG" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            "CARGO_PROFILE_TEST_DEBUG=$env:DEV_DEBUG" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $blockedExact = @(
+            'PATH', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER',
+            'CARGO_HOME', 'RUSTUP_HOME', 'HOME', 'USERPROFILE',
+            'RUNNER_TEMP', 'RUNNER_TOOL_CACHE', 'NODE_OPTIONS',
+            'BASH_ENV', 'ENV', 'PSMODULEPATH', 'COMSPEC', 'PATHEXT'
+          )
+          function Write-SafeGitHubEnv([string]$Key, [string]$Val) {
+            if ($Key -cnotmatch '^[A-Z_][A-Z0-9_]*$') {
+              throw "Invalid environment variable name: $Key"
+            }
+            if ($blockedExact -contains $Key -or $Key -cmatch '^(LD_|DYLD_|GITHUB_|ACTIONS_|RUNNER_)') {
+              throw "Refusing to export restricted environment variable: $Key"
+            }
+            if ($Val -match '[\r\n\0]') {
+              throw "Refusing multiline or NUL value for environment variable: $Key"
+            }
+            $delim = 'EOF_' + [guid]::NewGuid().ToString('N')
+            "$Key<<$delim`n$Val`n$delim" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
-          $map = $env:EXTRA_ENV_JSON | ConvertFrom-Json
-          foreach ($prop in $map.PSObject.Properties) {
-            "$($prop.Name)=$($prop.Value)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if (-not [string]::IsNullOrWhiteSpace($env:DEV_DEBUG)) {
+            if ($env:DEV_DEBUG -notmatch '^[A-Za-z0-9_-]+$') {
+              throw "Invalid dev-debug value: $env:DEV_DEBUG"
+            }
+            Write-SafeGitHubEnv 'CARGO_PROFILE_DEV_DEBUG' $env:DEV_DEBUG
+            Write-SafeGitHubEnv 'CARGO_PROFILE_TEST_DEBUG' $env:DEV_DEBUG
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:EXTRA_ENV_JSON)) {
+            $map = $env:EXTRA_ENV_JSON | ConvertFrom-Json -NoEnumerate
+            if ($null -ne $map) {
+              if ($map -is [System.Array] -or $map -is [string] -or $map -is [ValueType]) {
+                throw 'extra-env-json must be a JSON object'
+              }
+              foreach ($prop in $map.PSObject.Properties) {
+                Write-SafeGitHubEnv ([string]$prop.Name) ([string]$prop.Value)
+              }
+            }
           }
 
-      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-nextest@${{ inputs.nextest-version }}
 
@@ -366,29 +425,20 @@ jobs:
       PKG: ${{ inputs.build-release-pkg }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Resolve Rust toolchain version
-        id: tc
-        shell: bash
-        env:
-          INPUT_TC: ${{ inputs.toolchain }}
-        run: |
-          set -euo pipefail
-          tc="$INPUT_TC"
-          if [ -z "$tc" ] && [ -f rust-toolchain.toml ]; then
-            tc=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -1)
-          fi
-          echo "version=${tc:-1.99.0}" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+
+      - uses: myelum/ci/actions/setup-rust@b46b36677a6b82552d689d9968d602b24a839fb0
         with:
-          toolchain: ${{ steps.tc.outputs.version }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: win-release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - shell: pwsh
+          toolchain: ${{ inputs.toolchain }}
+          cache-key: win-release
+
+      - name: Build release preview
+        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:PKG -notmatch '^[A-Za-z0-9_-]+$') { throw "invalid package name: $env:PKG" }
           cargo build --release -p $env:PKG
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.build-release-pkg }}-${{ github.sha }}

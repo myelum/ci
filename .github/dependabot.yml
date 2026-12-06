@@ -1,4 +1,4 @@
-# Keep pinned GitHub Actions SHAs in trykA123/ci current with one weekly grouped PR.
+# Keep pinned GitHub Actions SHAs in myelum/ci current with one weekly grouped PR.
 version: 2
 updates:
   - package-ecosystem: github-actions

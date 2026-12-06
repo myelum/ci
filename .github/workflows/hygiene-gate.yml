@@ -1,0 +1,135 @@
+# Reusable hygiene gate (myelum/ci): commit identity, private key guard, personal OS path guard, optional plans guard.
+name: hygiene-gate
+
+on:
+  workflow_call:
+    inputs:
+      check-plans:
+        description: "Fail if tracked files contain internal planning, handoff, or audit scratch docs"
+        required: false
+        type: boolean
+        default: false
+      max-commits:
+        description: "Maximum commits to inspect when no explicit push/PR range is available"
+        required: false
+        type: number
+        default: 50
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check commit identity, secrets, and personal paths
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          MAX_COMMITS: ${{ inputs.max-commits }}
+          CHECK_PLANS: ${{ inputs.check-plans }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          errors = []
+
+          # 1. Commit author/committer identity guard
+          allowed_identities = {
+              ("trykA123", "35038870+trykA123@users.noreply.github.com"),
+              ("dependabot[bot]", "49699333+dependabot[bot]@users.noreply.github.com"),
+              ("github-actions[bot]", "41898282+github-actions[bot]@users.noreply.github.com"),
+          }
+          allowed_web_committer = ("GitHub", "noreply@github.com")
+
+          event = os.environ.get("EVENT_NAME", "")
+          pr_base = os.environ.get("PR_BASE_SHA", "")
+          push_before = os.environ.get("PUSH_BEFORE", "")
+          max_commits = max(1, int(os.environ.get("MAX_COMMITS", "50") or "50"))
+
+          rev_args = ["git", "log", "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce"]
+          if event == "pull_request" and pr_base and subprocess.run(
+              ["git", "cat-file", "-e", f"{pr_base}^{{commit}}"],
+              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+          ).returncode == 0:
+              rev_args.append(f"{pr_base}..HEAD")
+          elif event == "push" and push_before and set(push_before) != {"0"} and subprocess.run(
+              ["git", "cat-file", "-e", f"{push_before}^{{commit}}"],
+              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+          ).returncode == 0:
+              rev_args.append(f"{push_before}..HEAD")
+          else:
+              rev_args.extend(["-n", str(max_commits), "HEAD"])
+
+          out = subprocess.check_output(rev_args, text=True)
+          checked_commits = 0
+          for line in out.splitlines():
+              if not line.strip():
+                  continue
+              checked_commits += 1
+              sha, an, ae, cn, ce = line.split("\x1f")
+              if (an, ae) not in allowed_identities:
+                  errors.append(f"commit {sha[:12]}: disallowed author identity ({an})")
+              if (cn, ce) not in allowed_identities and (cn, ce) != allowed_web_committer:
+                  errors.append(f"commit {sha[:12]}: disallowed committer identity ({cn})")
+
+          # 2. Content scan across tracked files (patterns built dynamically to avoid self-matching)
+          priv_key_re = re.compile(r"-----" + r"BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY" + r"-----")
+          linux_home_re = re.compile(r"(?:^|[^A-Za-z0-9_])/" + r"ho" + r"me/(?!runner/|user/|example/|placeholder/|nobody/)([A-Za-z0-9._-]+)/")
+          macos_home_re = re.compile(r"(?:^|[^A-Za-z0-9_])/" + r"Us" + r"ers/(?!runner/|user/|example/|Shared/)([A-Za-z0-9._-]+)/")
+          win_home_re = re.compile(r"(?i)\bC:(?:\\|/)+" + r"Us" + r"ers(?:\\|/)+(?!runneradmin\b|Public\b|Default\b|user\b|example\b)([A-Za-z0-9._-]+)(?:\\|/)+")
+          homelab_mnt_re = re.compile(r"/" + r"mn" + r"t/[A-Za-z0-9._-]+/" + r"home" + r"lab\b")
+
+          tracked = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          check_plans = os.environ.get("CHECK_PLANS", "false").lower() == "true"
+          plan_path_re = re.compile(r"(?i)(^|/)(plans/|docs/plans/|.*[.]plan\.md$|BATTLE_PLAN[^/]*\.md$|HANDOFF[^/]*\.md$)")
+
+          checked_files = 0
+          for raw_path in tracked:
+              if not raw_path:
+                  continue
+              path = raw_path.decode("utf-8", errors="replace")
+              if not os.path.isfile(path):
+                  continue
+              checked_files += 1
+              if check_plans and plan_path_re.search(path):
+                  errors.append(f"{path}: internal plan/handoff document disallowed when check-plans=true")
+              try:
+                  with open(path, "rb") as fh:
+                      blob = fh.read()
+              except OSError:
+                  continue
+              if b"\0" in blob[:8192]:
+                  continue
+              text = blob.decode("utf-8", errors="ignore")
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  if priv_key_re.search(line):
+                      errors.append(f"{path}:{lineno}: private key material detected")
+                  if linux_home_re.search(line):
+                      errors.append(f"{path}:{lineno}: personal Linux home path detected")
+                  if macos_home_re.search(line):
+                      errors.append(f"{path}:{lineno}: personal macOS user path detected")
+                  if win_home_re.search(line):
+                      errors.append(f"{path}:{lineno}: personal Windows user path detected")
+                  if homelab_mnt_re.search(line):
+                      errors.append(f"{path}:{lineno}: local homelab mount path detected")
+
+          print(f"hygiene-gate: checked {checked_commits} commits and {checked_files} tracked files")
+          if errors:
+              for err in errors[:100]:
+                  print(f"::error::{err}")
+              if len(errors) > 100:
+                  print(f"::error::... and {len(errors) - 100} more hygiene violations")
+              sys.exit(1)
+          PY
