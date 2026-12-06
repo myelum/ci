@@ -14,6 +14,16 @@ on:
         required: false
         type: number
         default: 50
+      extra-allowed-users:
+        description: "Optional comma-separated synthetic test path tokens allowed under home-path checks (max 32)"
+        required: false
+        type: string
+        default: ""
+      privkey-fixture-paths:
+        description: "Optional comma-separated exact repo-relative paths for secret-scanner test fixtures (max 16)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -36,6 +46,8 @@ jobs:
           PUSH_BEFORE: ${{ github.event.before }}
           MAX_COMMITS: ${{ inputs.max-commits }}
           CHECK_PLANS: ${{ inputs.check-plans }}
+          EXTRA_ALLOWED_USERS: ${{ inputs.extra-allowed-users }}
+          PRIVKEY_FIXTURE_PATHS: ${{ inputs.privkey-fixture-paths }}
         run: |
           python3 - <<'PY'
           import os
@@ -90,34 +102,82 @@ jobs:
           # 2. Content detectors (patterns built dynamically to avoid self-matching)
           priv_key_re = re.compile(r"-----" + r"BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY" + r"-----")
           linux_home_re = re.compile(
-              r"(?:^|[^A-Za-z0-9_])/" + r"ho" + r"me/"
-              r"(?!(?:runner|user|example|placeholder|nobody)(?:$|[^A-Za-z0-9._-]))"
+              r"(?i)(?:^|[^A-Za-z0-9_])/" + r"ho" + r"me/"
               r"([A-Za-z0-9._-]+)(?:$|[^A-Za-z0-9._-])"
           )
           macos_home_re = re.compile(
-              r"(?:^|[^A-Za-z0-9_])/" + r"Us" + r"ers/"
-              r"(?!(?:runner|user|example|Shared)(?:$|[^A-Za-z0-9._-]))"
+              r"(?i)(?:^|[^A-Za-z0-9_])/" + r"Us" + r"ers/"
               r"([A-Za-z0-9._-]+)(?:$|[^A-Za-z0-9._-])"
           )
           win_home_re = re.compile(
               r"(?i)(?:^|[^A-Za-z0-9_])C:(?:\\|/)+" + r"Us" + r"ers(?:\\|/)+"
-              r"(?!(?:runneradmin|Public|Default|user|example)(?:$|[^A-Za-z0-9._-]))"
               r"([A-Za-z0-9._-]+)(?:$|[^A-Za-z0-9._-])"
           )
           homelab_mnt_re = re.compile(r"/" + r"mn" + r"t/[A-Za-z0-9._-]+/" + r"home" + r"lab\b")
           plan_path_re = re.compile(
               r"(?i)(^|/)(plans/|docs/plans/|.*[.]plan\.md$|BATTLE_PLAN[^/]*\.md$|HANDOFF[^/]*\.md$)"
           )
+          synth_file_re = re.compile(
+              r"^[a-z0-9_-]+\.(?:txt|rs|pdf|md|json|toml|yml|yaml|log|zip|7z)$"
+          )
+          canary_user_re = re.compile(r"^canary-user-[a-z0-9._-]+$")
+          valid_user_tok_re = re.compile(r"^[A-Za-z0-9._-]+$")
+          valid_rel_path_re = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+          builtin_allowed_users = {
+              "..", ".local",
+              "admin", "administrator", "alice", "bob", "carol", "dave", "eve",
+              "ana", "ann", "someone", "builder", "tester", "dev", "me", "other",
+              "runner", "runneradmin", "user", "example", "placeholder", "nobody",
+              "shared", "public", "default",
+          }
+
+          extra_users_raw = [
+              tok.strip() for tok in os.environ.get("EXTRA_ALLOWED_USERS", "").split(",") if tok.strip()
+          ]
+          if len(extra_users_raw) > 32:
+              sys.exit("::error::extra-allowed-users exceeds maximum of 32 tokens")
+          extra_allowed_users = set()
+          for tok in extra_users_raw:
+              if not valid_user_tok_re.fullmatch(tok):
+                  sys.exit(f"::error::invalid extra-allowed-users token: {tok!r}")
+              extra_allowed_users.add(tok.lower())
+
+          allowed_users = builtin_allowed_users | extra_allowed_users
+
+          privkey_paths_raw = [
+              p.strip() for p in os.environ.get("PRIVKEY_FIXTURE_PATHS", "").split(",") if p.strip()
+          ]
+          if len(privkey_paths_raw) > 16:
+              sys.exit("::error::privkey-fixture-paths exceeds maximum of 16 paths")
+          privkey_fixture_paths = set()
+          for rel in privkey_paths_raw:
+              if rel.startswith("/") or ".." in rel.split("/") or not valid_rel_path_re.fullmatch(rel):
+                  sys.exit(f"::error::invalid privkey-fixture-paths entry: {rel!r}")
+              privkey_fixture_paths.add(rel)
+
+          def is_allowed_user(token: str) -> bool:
+              low = token.lower()
+              if len(low) == 1 and low.isalpha():
+                  return True
+              if low in allowed_users:
+                  return True
+              if canary_user_re.fullmatch(low):
+                  return True
+              if synth_file_re.fullmatch(low):
+                  return True
+              return False
+
           check_plans = os.environ.get("CHECK_PLANS", "false").lower() == "true"
 
-          def scan_line(label: str, line: str) -> None:
-              if priv_key_re.search(line):
+          def scan_line(label: str, line: str, rel_path: str) -> None:
+              if rel_path not in privkey_fixture_paths and priv_key_re.search(line):
                   errors.append(f"{label}: private key material detected")
-              if linux_home_re.search(line):
+              if any(not is_allowed_user(m.group(1)) for m in linux_home_re.finditer(line)):
                   errors.append(f"{label}: personal Linux home path detected")
-              if macos_home_re.search(line):
+              if any(not is_allowed_user(m.group(1)) for m in macos_home_re.finditer(line)):
                   errors.append(f"{label}: personal macOS user path detected")
-              if win_home_re.search(line):
+              if any(not is_allowed_user(m.group(1)) for m in win_home_re.finditer(line)):
                   errors.append(f"{label}: personal Windows user path detected")
               if homelab_mnt_re.search(line):
                   errors.append(f"{label}: local homelab mount path detected")
@@ -144,7 +204,7 @@ jobs:
                       errors.append(f"commit {cur_commit} ({cur_file}): internal plan/handoff document disallowed when check-plans=true")
               elif line.startswith("+") and not line.startswith("+++"):
                   checked_added_lines += 1
-                  scan_line(f"commit {cur_commit} ({cur_file})", line[1:])
+                  scan_line(f"commit {cur_commit} ({cur_file})", line[1:], cur_file)
           if diff_proc.wait() != 0:
               sys.exit(f"git log -p failed with code {diff_proc.returncode}")
 
@@ -169,7 +229,7 @@ jobs:
                   continue
               text = blob.decode("utf-8", errors="ignore")
               for lineno, line in enumerate(text.splitlines(), 1):
-                  scan_line(f"{path}:{lineno}", line)
+                  scan_line(f"{path}:{lineno}", line, path)
 
           print(
               f"hygiene-gate: checked {checked_commits} commits "
