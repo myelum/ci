@@ -132,8 +132,8 @@ jobs:
           linux_prefix_re = re.compile(r"(?i)/" + r"ho" + r"me/")
           macos_prefix_re = re.compile(r"(?i)/" + r"Us" + r"ers/")
           win_prefix_re = re.compile(r"(?i)(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/)+" + r"Us" + r"ers(?:\\|/)+")
-          # Capture full Unicode/ASCII path component; include a trailing space-separated word when followed by / or \ (e.g. "alice smith/").
-          path_seg_re = re.compile(r"""([^\s/\\'"`<>|;,)\]}]+(?: [^\s/\\'"`<>|;,)\]}]+(?=[/\\]))?)""")
+          # Capture full Unicode/ASCII path component (or format placeholder); include a trailing space-separated word when followed by / or \.
+          path_seg_re = re.compile(r"""(\{[A-Za-z0-9_:.?#-]*\}|[^\s/\\'"`<>|;,)\]}]+(?: [^\s/\\'"`<>|;,)\]}]+(?=[/\\]))?)""")
 
           homelab_mnt_re = re.compile(r"/" + r"mn" + r"t/[A-Za-z0-9._-]+/" + r"home" + r"lab\b")
           plan_path_re = re.compile(
