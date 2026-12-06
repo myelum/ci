@@ -128,14 +128,14 @@ jobs:
           priv_key_end_re = re.compile(r"-----" + r"END ([A-Z0-9 ]+ )?PRIVATE KEY" + r"-----")
           pem_body_re = re.compile(r"^\s*[A-Za-z0-9+/=]{16,}\s*$")
           test_path_re = re.compile(r"(^|/)tests?/|(_tests?|^tests?)\.rs$|test_[^/]+\.rs$|/tests\.rs$")
-          cfg_test_re = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+          cfg_test_re = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*(?:test\s*\)|all\s*\(\s*test\b)")
 
           # Non-consuming prefix matchers so adjacent paths in one line are all scanned.
           linux_prefix_re = re.compile(r"(?i)/" + r"ho" + r"me/")
           macos_prefix_re = re.compile(r"(?i)/" + r"Us" + r"ers/")
           win_prefix_re = re.compile(r"(?i)(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/)+" + r"Us" + r"ers(?:\\|/)+")
           # Capture full Unicode/ASCII path component (or format placeholder); include a trailing space-separated word when followed by / or \.
-          path_seg_re = re.compile(r"""(\{[A-Za-z0-9_:.?#-]*\}|[^\s/\\'"`<>|;,)\]}]+(?: [^\s/\\'"`<>|;,)\]}]+(?=[/\\]))?)""")
+          path_seg_re = re.compile(r"""(\{[A-Za-z0-9_:.?#-]*\}|[^\s/\\'"`<>|;,)\]\}:\[]+(?: [^\s/\\'"`<>|;,)\]\}:\[]+(?=[/\\]))?)""")
 
           homelab_mnt_re = re.compile(r"/" + r"mn" + r"t/[A-Za-z0-9._-]+/" + r"home" + r"lab\b")
           plan_path_re = re.compile(
