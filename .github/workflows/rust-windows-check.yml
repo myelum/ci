@@ -80,10 +80,20 @@ on:
         type: string
         default: ""
       build-profile:
-        description: "Cargo profile for build-bin (debug or release)"
+        description: "Cargo profile for build-bin (release, vm-fast, or dev)"
         required: false
         type: string
-        default: "debug"
+        default: "release"
+      vm-bin-features:
+        description: "Optional pkg:features spec for build-bin (e.g. navo-app:tester)"
+        required: false
+        type: string
+        default: ""
+      vm-bin-pre-archive-pkg:
+        description: "Optional package name in build-bin that triggers pre-archive-script with -Destination vm-dist"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -475,12 +485,56 @@ jobs:
   build-vm-bin:
     if: inputs.build-bin != ''
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       INPUT_BUILD_BIN: ${{ inputs.build-bin }}
       INPUT_BUILD_PROFILE: ${{ inputs.build-profile }}
+      INPUT_PACKAGES: ${{ inputs.packages || '' }}
+      VM_BIN_FEATURES: ${{ inputs.vm-bin-features }}
+      VM_BIN_PRE_ARCHIVE_PKG: ${{ inputs.vm-bin-pre-archive-pkg }}
+      PRE_ARCHIVE_SCRIPT: ${{ inputs.pre-archive-script }}
+      EXTRA_ENV_JSON: ${{ inputs.extra-env-json }}
     steps:
+      - name: Validate package names and main invariant
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF -eq 'refs/heads/main' -and -not [string]::IsNullOrWhiteSpace($env:INPUT_PACKAGES)) {
+            throw 'Targeted package runs are forbidden on main; run the full workspace.'
+          }
+          $pkgs = @($env:INPUT_BUILD_BIN -split '\s+' | Where-Object { $_ })
+          if ($pkgs.Count -eq 0) { throw 'build-bin has no package names' }
+          foreach ($p in $pkgs) {
+            if ($p -notmatch '^[A-Za-z0-9_-]+$') { throw "invalid package name: $p" }
+          }
+          if ($env:INPUT_BUILD_PROFILE -notin @('release', 'vm-fast', 'dev')) {
+            throw "invalid build-profile: $env:INPUT_BUILD_PROFILE"
+          }
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Export extra environment variables
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not [string]::IsNullOrWhiteSpace($env:EXTRA_ENV_JSON)) {
+            $map = $env:EXTRA_ENV_JSON | ConvertFrom-Json -NoEnumerate
+            if ($null -ne $map) {
+              if ($map -is [System.Array] -or $map -is [string] -or $map -is [ValueType]) {
+                throw 'extra-env-json must be a JSON object'
+              }
+              foreach ($prop in $map.PSObject.Properties) {
+                $k = [string]$prop.Name
+                $v = [string]$prop.Value
+                if ($k -cnotmatch '^((NAVO|VANE|ENGRAM|MYELUM|PDFIUM|NEXTEST)_[A-Z0-9_]+|RUST_LOG|RUST_BACKTRACE)$') {
+                  throw "Disallowed extra-env-json key: $k"
+                }
+                if ($v -match '[\r\n\0]') { throw "Refusing multiline/NUL value for $k" }
+                $delim = 'EOF_' + [guid]::NewGuid().ToString('N')
+                "$k<<$delim`n$v`n$delim" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              }
+            }
+          }
 
       - uses: myelum/ci/actions/setup-rust@5a51ad37b7cd1031295e68a82d0de6ff6a5131d4
         with:
@@ -488,36 +542,68 @@ jobs:
           use-lld: ${{ inputs.use-lld }}
           cache-key: win-vm-bin-${{ inputs.build-profile }}
 
-      - name: Build VM binaries
+      - name: Build and stage VM binaries
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $pkgs = @($env:INPUT_BUILD_BIN -split '\s+' | Where-Object { $_ })
-          if ($pkgs.Count -eq 0) { throw 'build-bin has no package names' }
-          if ($env:INPUT_BUILD_PROFILE -notin @('debug', 'release')) {
-            throw "invalid build-profile: $env:INPUT_BUILD_PROFILE"
+          $featMap = @{}
+          if (-not [string]::IsNullOrWhiteSpace($env:VM_BIN_FEATURES)) {
+            foreach ($pair in ($env:VM_BIN_FEATURES -split '\s+' | Where-Object { $_ })) {
+              if ($pair -notmatch '^([A-Za-z0-9_-]+):([A-Za-z0-9_,-]+)$') {
+                throw "invalid vm-bin-features entry: $pair"
+              }
+              $featMap[$Matches[1]] = $Matches[2]
+            }
           }
-          New-Item -ItemType Directory -Force -Path vm-bin | Out-Null
+          New-Item -ItemType Directory -Force -Path vm-dist | Out-Null
           foreach ($p in $pkgs) {
-            if ($p -notmatch '^[A-Za-z0-9_-]+$') { throw "invalid package name: $p" }
             $cargoArgs = [Collections.Generic.List[string]]::new()
             $cargoArgs.AddRange([string[]]@('build', '--locked', '-p', $p, '--message-format=json-render-diagnostics'))
-            if ($env:INPUT_BUILD_PROFILE -eq 'release') { $cargoArgs.Add('--release') }
-            $out = & cargo @cargoArgs
+            if ($env:INPUT_BUILD_PROFILE -eq 'release') {
+              $cargoArgs.Add('--release')
+            } elseif ($env:INPUT_BUILD_PROFILE -eq 'vm-fast') {
+              $cargoArgs.AddRange([string[]]@('--profile', 'vm-fast'))
+            }
+            if ($featMap.ContainsKey($p)) {
+              $cargoArgs.AddRange([string[]]@('--features', $featMap[$p]))
+            }
+            $messages = & cargo @cargoArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            foreach ($line in $out) {
-              if (-not $line.StartsWith('{')) { continue }
-              $msg = $line | ConvertFrom-Json
-              if ($msg.reason -eq 'compiler-artifact' -and $msg.executable) {
-                Copy-Item -LiteralPath $msg.executable -Destination vm-bin -Force
+            $exes = @($messages |
+              Where-Object { $_.StartsWith('{') } |
+              ForEach-Object { $_ | ConvertFrom-Json } |
+              Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable -and $_.target.kind -contains 'bin' } |
+              ForEach-Object { $_.executable })
+            if ($exes.Count -eq 0) { throw "package $p produced no binary" }
+            foreach ($exe in $exes) {
+              Copy-Item -LiteralPath $exe -Destination vm-dist -Force
+              $pdb = [IO.Path]::ChangeExtension($exe, 'pdb')
+              if (Test-Path -LiteralPath $pdb) {
+                Copy-Item -LiteralPath $pdb -Destination vm-dist -Force
               }
             }
           }
-          $built = @(Get-ChildItem -LiteralPath vm-bin -File)
-          if ($built.Count -eq 0) { throw 'build-bin produced no executable artifacts' }
+          if (-not [string]::IsNullOrWhiteSpace($env:VM_BIN_PRE_ARCHIVE_PKG) -and ($pkgs -contains $env:VM_BIN_PRE_ARCHIVE_PKG) -and -not [string]::IsNullOrWhiteSpace($env:PRE_ARCHIVE_SCRIPT)) {
+            $scriptPath = $env:PRE_ARCHIVE_SCRIPT.Trim()
+            if ($scriptPath -notmatch '^\.github/scripts/[A-Za-z0-9._-]+\.ps1$' -or $scriptPath.Contains('..')) {
+              throw "invalid pre-archive-script: $scriptPath"
+            }
+            $scriptsRoot = (Resolve-Path -LiteralPath '.github/scripts').Path
+            $resolvedScript = (Resolve-Path -LiteralPath $scriptPath).Path
+            if (-not $resolvedScript.StartsWith($scriptsRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+              throw "pre-archive-script escaped .github/scripts: $scriptPath"
+            }
+            $global:LASTEXITCODE = 0
+            & $resolvedScript -Destination vm-dist
+            if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Get-ChildItem -LiteralPath vm-dist | Format-Table Name, Length
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vm-bin-${{ github.sha }}
-          path: vm-bin/*
-          retention-days: ${{ inputs.artifact-retention-days }}
+          path: vm-dist/
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true

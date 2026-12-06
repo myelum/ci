@@ -126,7 +126,9 @@ jobs:
           # 2. Content detectors (patterns built dynamically to avoid self-matching)
           priv_key_begin_re = re.compile(r"-----" + r"BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY" + r"-----")
           priv_key_end_re = re.compile(r"-----" + r"END ([A-Z0-9 ]+ )?PRIVATE KEY" + r"-----")
-          pem_body_re = re.compile(r"^\s*[A-Za-z0-9+/=]{32,}\s*$")
+          pem_body_re = re.compile(r"^\s*[A-Za-z0-9+/=]{16,}\s*$")
+          test_path_re = re.compile(r"(^|/)tests?/|(_tests?|^tests?)\.rs$|test_[^/]+\.rs$|/tests\.rs$")
+          cfg_test_re = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 
           # Non-consuming prefix matchers so adjacent paths in one line are all scanned.
           linux_prefix_re = re.compile(r"(?i)/" + r"ho" + r"me/")
@@ -176,23 +178,24 @@ jobs:
                   sys.exit(f"::error::invalid privkey-fixture-paths entry: {rel!r}")
               privkey_fixture_paths.add(rel)
 
-          def is_allowed_user(token: str, has_trailing_sep: bool) -> bool:
+          def is_allowed_user(token: str, has_trailing_sep: bool, in_test_scope: bool) -> bool:
               if template_placeholder_re.fullmatch(token):
                   return True
               low = token.lower()
               if len(low) == 1 and low.isascii() and low.isalpha():
                   return True
-              if low in allowed_users:
+              pool = allowed_users if in_test_scope else builtin_allowed_users
+              if low in pool:
                   return True
               if not has_trailing_sep and low.endswith(".") and low != "..":
                   stripped = low.rstrip(".")
-                  if stripped and stripped in allowed_users:
+                  if stripped and stripped in pool:
                       return True
               if not has_trailing_sep and low.isascii() and terminal_synth_file_re.fullmatch(low):
                   return True
               return False
 
-          def has_disallowed_home(line: str, prefix_re: re.Pattern) -> bool:
+          def has_disallowed_home(line: str, prefix_re: re.Pattern, in_test_scope: bool) -> bool:
               for m in prefix_re.finditer(line):
                   tail = line[m.end():]
                   seg_m = path_seg_re.match(tail)
@@ -201,7 +204,7 @@ jobs:
                   token = seg_m.group(1)
                   after = tail[seg_m.end():seg_m.end() + 1]
                   has_trailing_sep = after in ("/", "\\")
-                  if not is_allowed_user(token, has_trailing_sep):
+                  if not is_allowed_user(token, has_trailing_sep, in_test_scope):
                       return True
               return False
 
@@ -210,22 +213,30 @@ jobs:
           def scan_blob_text(label_prefix: str, text: str, rel_path: str) -> int:
               lines = text.splitlines()
               is_privkey_fixture = rel_path in privkey_fixture_paths
+              has_pem_end = bool(priv_key_end_re.search(text))
+              is_test_file = bool(test_path_re.search(rel_path))
+              in_cfg_test = False
               for idx, line in enumerate(lines):
                   lineno = idx + 1
                   label = f"{label_prefix}:{lineno}"
+                  if not is_test_file and rel_path.endswith(".rs") and cfg_test_re.match(line):
+                      in_cfg_test = True
+                  in_test_scope = is_test_file or in_cfg_test
                   if priv_key_begin_re.search(line):
                       if not is_privkey_fixture:
                           errors.append(f"{label}: private key material detected")
                       else:
-                          # Even inside allowlisted secret-scanner fixtures, reject real multi-line PEM bodies.
-                          window = lines[idx + 1 : idx + 12]
-                          if any(pem_body_re.match(w) or priv_key_end_re.search(w) for w in window):
-                              errors.append(f"{label}: multi-line private key body detected inside fixture path")
-                  if has_disallowed_home(line, linux_prefix_re):
+                          # Inside allowlisted secret-scanner fixtures, allow only single-line quoted header literals
+                          # and reject any PEM end marker in the file or base64 key payload lines following the header.
+                          is_quoted_literal = ('"' in line) or ("'" in line)
+                          window = lines[idx + 1 : idx + 65]
+                          if has_pem_end or not is_quoted_literal or any(pem_body_re.match(w) for w in window):
+                              errors.append(f"{label}: private key payload detected inside fixture path")
+                  if has_disallowed_home(line, linux_prefix_re, in_test_scope):
                       errors.append(f"{label}: personal Linux home path detected")
-                  if has_disallowed_home(line, macos_prefix_re):
+                  if has_disallowed_home(line, macos_prefix_re, in_test_scope):
                       errors.append(f"{label}: personal macOS user path detected")
-                  if has_disallowed_home(line, win_prefix_re):
+                  if has_disallowed_home(line, win_prefix_re, in_test_scope):
                       errors.append(f"{label}: personal Windows user path detected")
                   if homelab_mnt_re.search(line):
                       errors.append(f"{label}: local homelab mount path detected")
@@ -272,11 +283,10 @@ jobs:
                   stdout=subprocess.PIPE,
               )
               assert cat_proc.stdin is not None and cat_proc.stdout is not None
-              items = list(commit_blobs.items())
-              payload = "".join(f"{oid}\n" for (oid, _), _ in items).encode("ascii")
-              cat_proc.stdin.write(payload)
-              cat_proc.stdin.close()
-              for (oid, path), csha in items:
+              for (oid, path), csha in commit_blobs.items():
+                  # Lock-step request/response avoids pipe deadlocks on large commit ranges.
+                  cat_proc.stdin.write(f"{oid}\n".encode("ascii"))
+                  cat_proc.stdin.flush()
                   header = cat_proc.stdout.readline().decode("utf-8", errors="replace").strip()
                   hparts = header.split()
                   if len(hparts) < 3 or hparts[1] != "blob":
@@ -288,6 +298,7 @@ jobs:
                       continue
                   checked_commit_blobs += 1
                   scan_blob_text(f"commit {csha} ({path})", blob.decode("utf-8", errors="ignore"), path)
+              cat_proc.stdin.close()
               if cat_proc.wait() != 0:
                   sys.exit(f"git cat-file --batch failed with code {cat_proc.returncode}")
 
