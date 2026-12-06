@@ -13,6 +13,7 @@ WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "hygiene-gate.yml"
 
 ALLOWED_AUTHOR = ("trykA123", "35038870+trykA123@users.noreply.github.com")
 GH_DISPLAY_AUTHOR = ("trykA", "35038870+trykA123@users.noreply.github.com")
+SPOOFED_WEB_AUTHOR = ("spoofed-name", "35038870+trykA123@users.noreply.github.com")
 GH_WEB_COMMITTER = ("GitHub", "noreply@github.com")
 DISALLOWED_AUTHOR = ("external-dev", "attacker@example.com")
 
@@ -278,13 +279,61 @@ class HygieneGatePullRequestTests(unittest.TestCase):
                 repo,
                 base_sha,
                 side,
-                author=GH_DISPLAY_AUTHOR,
+                author=SPOOFED_WEB_AUTHOR,
                 committer=GH_WEB_COMMITTER,
             )
 
             res = self._run_gate(repo, {"PR_BASE_SHA": base_sha, "PR_HEAD_SHA": merge_tip})
             self.assertNotEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            self.assertIn("disallowed author identity (spoofed-name)", res.stdout + res.stderr)
+
+    def test_push_github_squash_merge_commit_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, base_sha = self._init_repo(td)
+            self._commit_file(
+                repo,
+                "squashed.txt",
+                "squash merge from github\n",
+                "feat: squashed (#2)",
+                author=GH_DISPLAY_AUTHOR,
+                committer=GH_WEB_COMMITTER,
+            )
+
+            res = self._run_gate(repo, {"EVENT_NAME": "push", "PUSH_BEFORE": base_sha})
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            self.assertIn("checked 1 commits", res.stdout)
+
+    def test_push_local_tryka_author_without_github_committer_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, base_sha = self._init_repo(td)
+            self._commit_file(
+                repo,
+                "local.txt",
+                "local misconfigured author\n",
+                "bad local author",
+                author=GH_DISPLAY_AUTHOR,
+                committer=ALLOWED_AUTHOR,
+            )
+
+            res = self._run_gate(repo, {"EVENT_NAME": "push", "PUSH_BEFORE": base_sha})
+            self.assertNotEqual(res.returncode, 0, msg=res.stdout + res.stderr)
             self.assertIn("disallowed author identity (trykA)", res.stdout + res.stderr)
+
+    def test_push_github_committer_unknown_author_name_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, base_sha = self._init_repo(td)
+            self._commit_file(
+                repo,
+                "spoof.txt",
+                "spoofed web author\n",
+                "spoofed",
+                author=SPOOFED_WEB_AUTHOR,
+                committer=GH_WEB_COMMITTER,
+            )
+
+            res = self._run_gate(repo, {"EVENT_NAME": "push", "PUSH_BEFORE": base_sha})
+            self.assertNotEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            self.assertIn("disallowed author identity (spoofed-name)", res.stdout + res.stderr)
 
     def test_missing_pr_head_sha_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
