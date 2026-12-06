@@ -1,10 +1,14 @@
-# Shared Rust setup: toolchain, optional Linux GUI deps, optional Windows rust-lld, cache, and prebuilt tools.
+# Shared Rust setup (myelum/ci): toolchain, optional targets, optional Linux GUI deps, optional Windows rust-lld, cache, and prebuilt tools.
 name: Setup Rust
 description: Install Rust toolchain, configure CI cargo flags, restore shared rust-cache, and install prebuilt cargo tools.
 
 inputs:
   toolchain:
     description: "Rust toolchain version (empty reads rust-toolchain.toml or falls back to 1.99.0)"
+    required: false
+    default: ""
+  targets:
+    description: "Comma-separated rustup targets, e.g. x86_64-unknown-linux-gnu"
     required: false
     default: ""
   components:
@@ -50,6 +54,10 @@ runs:
           tc=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -1)
         fi
         tc="${tc:-1.99.0}"
+        if [[ ! "$tc" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          echo "invalid toolchain specification: $tc" >&2
+          exit 1
+        fi
         echo "version=$tc" >> "$GITHUB_OUTPUT"
 
     - name: Export CI Cargo environment
@@ -60,15 +68,17 @@ runs:
           echo "CARGO_INCREMENTAL=0"
         } >> "$GITHUB_ENV"
 
-    - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
       with:
         toolchain: ${{ steps.tc.outputs.version }}
+        targets: ${{ inputs.targets }}
         components: ${{ inputs.components }}
 
     - name: Enable bundled rust-lld as lld-link on Windows
       if: runner.os == 'Windows' && inputs.use-lld == 'true'
       shell: pwsh
       run: |
+        $ErrorActionPreference = 'Stop'
         $sysroot = (rustc --print sysroot).Trim()
         $rustLld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
         if (-not (Test-Path -LiteralPath $rustLld)) {
@@ -90,7 +100,7 @@ runs:
           libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev \
           libasound2-dev libzstd-dev
 
-    - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         shared-key: ${{ inputs.cache-key }}
         save-if: ${{ inputs.save-cache == 'true' || (inputs.save-cache == 'auto' && github.ref == 'refs/heads/main') }}
@@ -98,6 +108,6 @@ runs:
 
     - name: Install prebuilt cargo tools
       if: inputs.tools != ''
-      uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+      uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
       with:
         tool: ${{ inputs.tools }}
