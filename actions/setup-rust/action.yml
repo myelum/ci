@@ -62,10 +62,17 @@ runs:
 
     - name: Export CI Cargo environment
       shell: bash
+      env:
+        INPUT_TC: ${{ inputs.toolchain }}
+        RESOLVED_TC: ${{ steps.tc.outputs.version }}
       run: |
+        set -euo pipefail
         {
           echo "CARGO_TERM_COLOR=always"
           echo "CARGO_INCREMENTAL=0"
+          if [ -n "$INPUT_TC" ]; then
+            echo "RUSTUP_TOOLCHAIN=$RESOLVED_TC"
+          fi
         } >> "$GITHUB_ENV"
 
     - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
