@@ -43,6 +43,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           MAX_COMMITS: ${{ inputs.max-commits }}
@@ -64,20 +65,40 @@ jobs:
               ("dependabot[bot]", "49699333+dependabot[bot]@users.noreply.github.com"),
               ("github-actions[bot]", "41898282+github-actions[bot]@users.noreply.github.com"),
           }
+          allowed_emails = {email for _, email in allowed_identities}
           allowed_web_committer = ("GitHub", "noreply@github.com")
+          sha40_re = re.compile(r"^[0-9a-fA-F]{40}$")
 
           event = os.environ.get("EVENT_NAME", "")
           pr_base = os.environ.get("PR_BASE_SHA", "").strip()
+          pr_head = os.environ.get("PR_HEAD_SHA", "").strip()
           push_before = os.environ.get("PUSH_BEFORE", "").strip()
           default_branch = os.environ.get("DEFAULT_BRANCH", "main").strip() or "main"
           max_commits = max(1, int(os.environ.get("MAX_COMMITS", "50") or "50"))
 
-          def commit_exists(ref: str) -> bool:
-              return bool(ref) and subprocess.run(
-                  ["git", "cat-file", "-e", f"{ref}^{{commit}}"],
-                  stdout=subprocess.DEVNULL,
+          def resolve_commit(ref: str) -> str:
+              if not ref or ref.startswith("-"):
+                  return ""
+              proc = subprocess.run(
+                  ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                  stdout=subprocess.PIPE,
                   stderr=subprocess.DEVNULL,
-              ).returncode == 0
+                  text=True,
+              )
+              return proc.stdout.strip() if proc.returncode == 0 else ""
+
+          def commit_exists(ref: str) -> bool:
+              return bool(resolve_commit(ref))
+
+          def commit_identities(sha: str) -> tuple[str, str, str, str]:
+              meta = subprocess.check_output(
+                  ["git", "show", "-s", "--format=%an%x1f%ae%x1f%cn%x1f%ce", sha],
+                  text=True,
+              ).rstrip("\r\n")
+              parts = meta.split("\x1f")
+              if len(parts) != 4:
+                  sys.exit(f"::error::hygiene-gate: malformed identity metadata on commit {sha[:12]}")
+              return parts[0], parts[1], parts[2], parts[3]
 
           def is_ancestor(older: str, newer: str) -> bool:
               return subprocess.run(
@@ -86,10 +107,42 @@ jobs:
                   stderr=subprocess.DEVNULL,
               ).returncode == 0
 
+          skipped_synthetic_merge = ""
           if event == "pull_request":
-              if not commit_exists(pr_base):
+              base_oid = resolve_commit(pr_base) if sha40_re.fullmatch(pr_base) else ""
+              if not base_oid:
                   sys.exit(f"::error::hygiene-gate: missing or unreachable pull_request base commit ({pr_base!r})")
-              rev_args = [f"{pr_base}..HEAD"]
+              pr_head_oid = resolve_commit(pr_head) if sha40_re.fullmatch(pr_head) else ""
+              if not pr_head_oid:
+                  sys.exit(f"::error::hygiene-gate: missing or unreachable pull_request head commit ({pr_head!r})")
+              head_oid = resolve_commit("HEAD")
+              if not head_oid:
+                  sys.exit("::error::hygiene-gate: missing or unreachable HEAD commit")
+
+              if head_oid == pr_head_oid:
+                  rev_args = [f"{base_oid}..{pr_head_oid}"]
+              else:
+                  head_parents = subprocess.check_output(
+                      ["git", "show", "-s", "--format=%P", head_oid],
+                      text=True,
+                  ).split()
+                  an, ae, cn, ce = commit_identities(head_oid)
+                  is_verified_synthetic_merge = (
+                      base_oid != pr_head_oid
+                      and len(head_parents) == 2
+                      and head_parents == [base_oid, pr_head_oid]
+                      and (cn, ce) == allowed_web_committer
+                      and bool(an.strip())
+                      and ae in allowed_emails
+                  )
+                  if not is_verified_synthetic_merge:
+                      sys.exit(
+                          "::error::hygiene-gate: pull_request HEAD "
+                          f"({head_oid[:12]}) is neither PR_HEAD_SHA ({pr_head_oid[:12]}) "
+                          f"nor a verified GitHub synthetic merge of ({base_oid[:12]}, {pr_head_oid[:12]})"
+                      )
+                  skipped_synthetic_merge = head_oid
+                  rev_args = [f"{base_oid}..{pr_head_oid}"]
           elif event == "push":
               if push_before and set(push_before) != {"0"} and commit_exists(push_before) and is_ancestor(push_before, "HEAD"):
                   rev_args = [f"{push_before}..HEAD"]
@@ -97,10 +150,8 @@ jobs:
                   # New branch or rewritten history: inspect every commit not already on the remote default branch,
                   # or all reachable commits if the default branch itself is being created/rewritten.
                   base_ref = f"refs/remotes/origin/{default_branch}"
-                  head_oid = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-                  base_oid = ""
-                  if commit_exists(base_ref):
-                      base_oid = subprocess.check_output(["git", "rev-parse", base_ref], text=True).strip()
+                  head_oid = resolve_commit("HEAD")
+                  base_oid = resolve_commit(base_ref)
                   if base_oid and base_oid != head_oid:
                       rev_args = ["HEAD", "--not", base_ref]
                   else:
@@ -113,11 +164,7 @@ jobs:
           ]
 
           for sha in commits:
-              meta = subprocess.check_output(
-                  ["git", "show", "-s", "--format=%an%x1f%ae%x1f%cn%x1f%ce", sha],
-                  text=True,
-              ).rstrip("\r\n")
-              an, ae, cn, ce = meta.split("\x1f")
+              an, ae, cn, ce = commit_identities(sha)
               if (an, ae) not in allowed_identities:
                   errors.append(f"commit {sha[:12]}: disallowed author identity ({an})")
               if (cn, ce) not in allowed_identities and (cn, ce) != allowed_web_committer:
@@ -323,8 +370,13 @@ jobs:
                   continue
               scan_blob_text(path, blob.decode("utf-8", errors="ignore"), path)
 
+          skipped_note = (
+              f" (skipped verified synthetic PR merge {skipped_synthetic_merge[:12]})"
+              if skipped_synthetic_merge
+              else ""
+          )
           print(
-              f"hygiene-gate: checked {len(commits)} commits "
+              f"hygiene-gate: checked {len(commits)} commits{skipped_note} "
               f"({checked_commit_blobs} unique changed blobs) and {checked_files} tracked files"
           )
           if errors:
