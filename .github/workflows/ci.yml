@@ -98,6 +98,9 @@ jobs:
           print(f"Verified {len(yaml_files)} YAML files structurally ({len(text_files)} total files): all external uses: are 40-char SHA pinned and zero forbidden patterns found.")
           PY
 
+      - name: Run workflow regression tests
+        run: python3 -m unittest discover -s tests -v
+
   hygiene:
     uses: ./.github/workflows/hygiene-gate.yml
     with:
