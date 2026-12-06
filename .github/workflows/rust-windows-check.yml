@@ -283,7 +283,7 @@ jobs:
                 if (($i + 1) -lt $rawArgs.Count -and ($rawArgs[$i + 1] -is [string]) -and -not $rawArgs[$i + 1].StartsWith('-')) {
                   $val = $rawArgs[$i + 1]
                   if ($val -match '[\r\n\0]' -or $val.Contains('..') -or $val -notmatch '^[A-Za-z0-9_./:-]+$') {
-                    throw "Unsafe pre-archive-args value for -$paramName: $val"
+                    throw "Unsafe pre-archive-args value for -${paramName}: $val"
                   }
                   $named[$paramName] = $val
                   $i++
