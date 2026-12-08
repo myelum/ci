@@ -1,6 +1,6 @@
 # Shared CI/CD (`myelum/ci`)
 
-Reusable GitHub Actions workflows and composite actions for the Myelum suite (`navo`, `vane`, `engram`, `engram-lens`, `engram-reflex`, and `myelum-ingest`).
+Reusable GitHub Actions workflows and composite actions for the Myelum suite (`myelum`, `navo`, `vane`, `engram`, `engram-lens`, and `engram-reflex`).
 
 Callers pin every workflow and action to a full 40-char commit SHA (Dependabot keeps upstream SHAs updated).
 
@@ -54,7 +54,7 @@ jobs:
 
 For Linux desktop checks (`navo`, `vane`), call `myelum/ci/.github/workflows/rust-linux-gate.yml@<SHA>` with `linux-deps: true`.
 
-### Rust CLIs (`engram`, `engram-lens`, `engram-reflex`, `myelum-ingest`)
+### Rust CLIs (`myelum`, `engram`, `engram-lens`, `engram-reflex`)
 
 - **Gate:** call `myelum/ci/.github/workflows/rust-linux-gate.yml@<SHA>` (defaults to `linux-deps: false`, runs `fmt`, `clippy`, `deny`, `audit`, `nextest`, doc-tests).
 - **Hygiene:** call `myelum/ci/.github/workflows/hygiene-gate.yml@<SHA>` with `check-plans: true` on public repos.

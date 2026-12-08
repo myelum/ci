@@ -15,7 +15,7 @@ on:
         type: string
         default: ""
       binary-name:
-        description: "Built CLI binary stem without .exe (e.g. engram, engram-lens, decide, myelum-ingest)"
+        description: "Built CLI binary stem without .exe (e.g. myelum, engram, engram-lens, decide)"
         required: true
         type: string
       asset-prefix:
