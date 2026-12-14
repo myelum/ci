@@ -113,6 +113,104 @@ runs:
         save-if: ${{ inputs.save-cache == 'true' || (inputs.save-cache == 'auto' && github.ref == 'refs/heads/main') }}
         cache-on-failure: ${{ inputs.cache-on-failure }}
 
+    - name: Ensure unzip is available on Windows for install-action
+      if: runner.os == 'Windows' && inputs.tools != ''
+      shell: bash
+      run: |
+        set -euo pipefail
+        if type -P unzip >/dev/null 2>&1; then
+          exit 0
+        fi
+        shim_dir="$(cygpath -u "$RUNNER_TEMP")/win-unzip-shim"
+        mkdir -p "$shim_dir"
+        cat <<'EOF' > "$shim_dir/unzip"
+        #!/usr/bin/env bash
+        set -euo pipefail
+
+        dest="."
+        archive=""
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --)
+              shift
+              break
+              ;;
+            -d)
+              if [ "$#" -lt 2 ]; then
+                echo "unzip shim: -d requires a directory argument" >&2
+                exit 2
+              fi
+              dest="$2"
+              shift 2
+              ;;
+            -d*)
+              dest="${1#-d}"
+              shift
+              ;;
+            -[qo]*)
+              flags="${1#-}"
+              if [[ ! "$flags" =~ ^[qo]+$ ]]; then
+                echo "unzip shim: unsupported option '$1'" >&2
+                exit 2
+              fi
+              shift
+              ;;
+            -*)
+              echo "unzip shim: unsupported option '$1'" >&2
+              exit 2
+              ;;
+            *)
+              if [ -z "$archive" ]; then
+                archive="$1"
+                shift
+              else
+                echo "unzip shim: member filtering is not supported ('$1')" >&2
+                exit 2
+              fi
+              ;;
+          esac
+        done
+        if [ "$#" -gt 0 ]; then
+          if [ -z "$archive" ]; then
+            archive="$1"
+            shift
+          fi
+          if [ "$#" -gt 0 ]; then
+            echo "unzip shim: member filtering is not supported ('$1')" >&2
+            exit 2
+          fi
+        fi
+        if [ -z "$dest" ]; then
+          echo "unzip shim: -d directory cannot be empty" >&2
+          exit 2
+        fi
+        if [ -z "$archive" ]; then
+          echo "unzip shim: missing archive path" >&2
+          exit 2
+        fi
+        if [ ! -f "$archive" ]; then
+          echo "unzip shim: archive not found: $archive" >&2
+          exit 2
+        fi
+
+        mkdir -p -- "$dest"
+        win_src="$(cygpath -aw -- "$archive")"
+        win_dst="$(cygpath -aw -- "$dest")"
+        pwsh_bin="$(command -v pwsh || true)"
+        if [ -z "$pwsh_bin" ] && [ -x "/c/Program Files/PowerShell/7/pwsh.exe" ]; then
+          pwsh_bin="/c/Program Files/PowerShell/7/pwsh.exe"
+        fi
+        if [ -z "$pwsh_bin" ]; then
+          echo "unzip shim: pwsh not found" >&2
+          exit 1
+        fi
+        # shellcheck disable=SC2016
+        MSYS2_ARG_CONV_EXCL="*" UNZIP_SRC="$win_src" UNZIP_DST="$win_dst" \
+          "$pwsh_bin" -NoProfile -NonInteractive -Command '$ErrorActionPreference = "Stop"; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:UNZIP_SRC, $env:UNZIP_DST, $true)'
+        EOF
+        chmod +x "$shim_dir/unzip"
+        cygpath -w "$shim_dir" >> "$GITHUB_PATH"
+
     - name: Install prebuilt cargo tools
       if: inputs.tools != ''
       uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
